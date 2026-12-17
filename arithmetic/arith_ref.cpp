@@ -10,7 +10,8 @@ namespace arithmetic
     bool refInit()
     {
 #ifdef GMP
-        Arithmetic::arithmetics().emplace_back(new ArithmeticGMP());
+        if (dynamic_cast<GMPArithmetic*>(&GiantsArithmetic::default_arithmetic()) != nullptr)
+            Arithmetic::arithmetics().emplace_back(new ArithmeticGMP());
 #endif
         return true;
     }
