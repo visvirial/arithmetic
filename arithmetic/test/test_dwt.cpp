@@ -1535,13 +1535,30 @@ namespace
             { { 3, 2, 100, -(1 << 30) }, "c = -2^30" },
             { { 3, 2, 100, 3 }, "gcd(k, c) = 3" },
             { { 6, 654, 100, -9 }, "gcd(k, c) = 3" },
-            { { 3, 2, 100, 1, 5 }, "factor does not divide" } };
+            { { 3, 2, 100, 1, 5 }, "factor does not divide" },
+            { { 41, 3, 10, 4194304 }, "c > k*b^n" },
+            { { 1, 2, 20, 1048577 }, "c = k*b^n + 1" },
+            { { 1, 2, 20, 3000001 }, "c > 2*k*b^n" },
+            { { 1, 2, 20, -3000001 }, "N0 < 0" },
+            { { 1, 2, 20, 524288 }, "2c = k*b^n" },
+            { { 1, 2, 20, -524289 }, "2|c| > k*b^n" } };
         for (const Bad& b : bad)
         {
             Pair p;
             bool ok = p.setup(b.num);
             check(!ok, std::string(b.what) + ": accepted");
             printf("  %-40s %s\n", b.what, ok ? "ACCEPTED" : p.error.data());
+        }
+
+        // Just inside the |c| limit: normalization must converge and match GMP.
+        for (const Num& num : std::vector<Num>{ { 1, 2, 20, 524287 }, { 1, 2, 20, -524287 }, { 41, 3, 10, 1210503 }, { 41, 3, 10, -1210503 } })
+        {
+            CaseResult r = run_case(num, 300, 100);
+            if (r.status == CASE_UNSUPPORTED)
+                fail(num.str() + ": rejected (" + r.error + ")");
+            else if (r.status == CASE_PASS)
+                pass();
+            printf("  %-40s L=%d %s\n", num.str().data(), r.L, r.status == CASE_PASS ? "ok" : r.status == CASE_FAIL ? "FAIL" : r.error.data());
         }
 
         auto expect = [&](const char* what, std::function<void()> f)

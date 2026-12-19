@@ -311,6 +311,11 @@ namespace arithmetic
         }
         if (x != 1)
             return "gcd(k, c) != 1";
+        // A wrap of the top carry adds -c*q to word 0; normalization converges only if |c| is
+        // well inside the balanced range of k*b^n. Require 2|c| < k*b^n (this also keeps N0 > 0).
+        uint64_t bn = power_below(b, n, (1ULL << 62)/k); // 0 if k*b^n >= 2^62
+        if (bn != 0 && k*bn <= 2*c_abs)
+            return "c too large for k*b^n";
         return "";
     }
 
