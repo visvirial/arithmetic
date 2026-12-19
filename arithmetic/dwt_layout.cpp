@@ -356,6 +356,12 @@ namespace arithmetic
         // three fits of that term are combined. The output scale k/a_m grows with k: linearly with
         // gwnum's layout, where the top word is short, and quadratically with ceil(n*j/L),
         // where the top word is k times longer.
+        // The |c| term was refitted with test_dwt (only=roundoff dump, |c| = 1..2^29-1, 12953 lengths):
+        // the weight spread (|c|/k)^(j/L) costs up to 3.7 bits more than log2|c| from |c| = 2^3.5
+        // in gwnum's layout, and up to 3 bits more from |c| = 2^16 in the ceil layout.
+        // Above |c| = 512 a second term takes over at small b-per-word, where the large products
+        // of the wrapped part (scaled by c) drown the small ones. It is a least squares fit
+        // moved up by the largest residual plus 1 bit.
         double log2b = std::log2((double)b);
         double bpw = (double)n*log2b/L;
         double log2k = std::log2((double)k);
@@ -364,9 +370,16 @@ namespace arithmetic
         log2err += std::max(std::max(1.37*log2b - 50.4, 1.66*log2b - 53.1), 2*log2b - 56.0);
         DwtGwPattern gw(k, b, n, L);
         if (gw.exponent(L - 1) <= n)
-            log2err += log2k + log2c + 2.7;
+            log2err += log2k + log2c + std::min(std::max(log2c - 3.5, 0.0), 3.7) + 2.7;
         else
-            log2err += 2*log2k + log2c - 2.0;
+            log2err += 2*log2k + log2c + std::min(std::max(log2c - 16.0, 0.0), 3.0) - 2.0;
+        if (std::abs(c) > 512)
+        {
+            double log2err_c = -54.84 + 1.724*log2c + 0.789*std::log2((double)L) + 1.942*bpw + 0.836*log2k + 1.483*log2b;
+            if (gw.exponent(L - 1) <= n)
+                log2err_c += 3.431;
+            log2err = std::max(log2err, log2err_c);
+        }
         return std::exp2(log2err);
     }
 
