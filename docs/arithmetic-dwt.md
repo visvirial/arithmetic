@@ -1,0 +1,193 @@
+# DWT arithmetic for k*b^n+c — `DwtLayout` and the `dwtref` reference
+
+This is the host-side half of an optional GPU backend: everything a k*b^n+c irrational-base discrete weighted transform (IBDWT) engine needs that is not the FFT itself. It is shared by every DWT engine. Today there is one engine, the CPU reference **`dwtref`**: a plain double-precision FFT that runs the same algorithm a GPU engine runs, so the whole pipeline can be checked bit for bit against GMP without a GPU.
+
+Nothing here is part of the default build. `dwtref` is compiled only with `-DARITH_DWT_REF`, through opt-in Makefile targets (§9).
+
+Source files:
+- `arithmetic/dwt_layout.{h,cpp}`: `DwtLayout` (word layout, weights, exact conversions, normalization, constants, serialization, round-off predictor, length selection), `DwtGwPattern` (gwnum's big-word rule), `DwtDD` (double-double).
+- `arithmetic/arith_dwtref.{h,cpp}`: `ArithmeticDwtRef` ("dwtref"), `DwtRefState`, `DwtRefArithmetic`, `CarefulDwtRefArithmetic`, `ReliableDwtRefArithmetic`, the FFT `DwtRefFFT` and the engine `DwtRefEngine`.
+- `arithmetic/test/test_dwt.cpp`: the differential test (§10).
+
+Companions: `arithmetic-foundation.md` (the `ModelState`/`ModelArithmetic` interface and gwnum's serialization), `task-lifecycle.md` (the `Reliable` protocol used by `Task`).
+
+## 1. Notation and word layout
+
+- `N0 = k*b^n + c`, `N = N0/factor` (a known factor may be divided out; all arithmetic is mod N0, results are reduced mod N).
+- `L` real words, `L` even. The word exponents are `e_0 = 0 < ... <= e_L = n`, word `j` has width `w_j = e_{j+1} - e_j` and base `B_j = b^{w_j}`. The top word has base `k*B_{L-1}`. Widths of 0 are legal.
+
+Two exponent sequences are used:
+
+1. **gwnum's layout** (`DwtGwPattern`). gwnum spreads `n + log_b(k)` digits over the words: `beta = (n + log_b k)/L`, `small_width = floor(beta)`, and word `j` is big (one more digit) if the 96-bit fixed-point counter `(1 - 2^-96) + j*frac(beta)` carries into its integer part when `frac(beta)` is added. `exponent(j) = j*small_width + (number of big words before j)`. The counter is reproduced exactly with 32-bit limbs; `test_dwt only=gwpattern` compares it with the flags gwnum writes, word for word.
+   When `exponent(L-1) <= n` (it is for every CRUS-style k), `DwtLayout` uses these exponents for `j < L` and `e_L = n`: the top word is short, with base `k*b^(n - e_{L-1})`.
+2. **ceil layout**, `e_j = ceil(n*j/L)`, used when gwnum's top word would start above `b^n` (k larger than about one word). The top word is then about k times longer than the others.
+
+The serialized words always follow gwnum's layout (§7), so `small_width()` and `is_big_word()` describe gwnum's layout in both cases.
+
+## 2. Representation
+
+A residue `x` is stored as balanced integer digits `d_j` with
+
+    V(d) = sum d_j * b^{e_j},   V(d) == x * k^-1 (mod N0).
+
+This is the convention gwnum's serialized IBDWT data implies: `gwdeserialize` multiplies by `k^-1` when it loads true-value (GENERALMOD) data into an IBDWT state, and by `k` in the other direction. The top word has base `k*B_{L-1}`, so a carry `q` out of it removes `q*k*b^n == -c*q (mod N0)`, which is put back as `-c*q` in word 0.
+
+Conversions (`DwtLayout::Impl`, GMP, divide and conquer):
+- `residue_to_digits(x)`: `V = x*k^-1 mod N0`, split into digits, normalize.
+- `digits_to_residue(d)`: `x = k*V(d) mod N0`.
+- `add_constant(s, d)` adds the representation of `s`: for `|c| = 1`, `k^-1 == -c*b^n`, so `-c*s*b^{w_{L-1}}` goes into the top word; otherwise `s` times the precomputed digits of `k^-1 mod N0`.
+
+## 3. Weights, transform, exact integer output
+
+- Weights: `a_j = b^{(e_j*L - n*j)/L} * (|c|/k)^{j/L}`. They are valid for any integer exponent sequence, which is why gwnum's layout can be used directly.
+- For `i + j = m`, `a_i*a_j/a_m = b^delta` with an integer `delta` that exactly matches the digit exponents. For `i + j = m + L` there is an extra factor `|c|/k`, and `b^n == -c/k`, so the wrapped products come back with the right sign and size.
+- The weighted convolution (negacyclic for `c > 0`, cyclic for `c < 0`) multiplied by `k/a_m` is the **integer** `Z_m = k*S_m - c*S'_m` (`S` the plain part, `S'` the wrapped part), and `sum Z_m b^{e_m} == k*V_x*V_y == V(rep(x*y))`. No division and no correction step are needed.
+- `c > 0`: right-angle transform, complex FFT of length `H = L/2` on `u_j = (a_j*d_j + i*a_{j+H}*d_{j+H}) * theta^j`, `theta = e^{i*pi/L}`. After the pointwise product and the inverse FFT, `Z_j = k/(H*a_j) * Re(theta^-j v_j)` and `Z_{j+H} = k/(H*a_{j+H}) * Im(theta^-j v_j)`.
+- `c < 0`: cyclic transform of the real weighted data (the reference uses a complex FFT of length `L`; a GPU engine uses D2Z/Z2D).
+- Tables are built in double-double (`DwtDD`, about 106 bits): the L-th root of `b` and of `|c|/k` by Newton iteration, two-level power tables of about `sqrt(L)` entries each, `sin`/`cos` of `pi*t/den` by argument reduction and Taylor series. Every table entry is rounded to double once. `long double` is not used (it is 64-bit on MSVC).
+- `DwtRefFFT` is a recursive mixed-radix (2, 3, 5) decimation-in-time FFT with an exact root table. It is slow but simple; it is a test oracle, not a product.
+
+The round-off of a product is `max |z - rint(z)|` over all outputs (`DwtRefEngine::inverse_round`).
+
+## 4. Multiplication, constants, carry, careful mode
+
+`mul(a, b, res, options)`:
+1. If `set_next_ops_carefully()` is pending, the op runs carefully (step 5).
+2. Each operand uses its cached transform if it has one. Otherwise it is transformed, into the operand when `ARGn_TRANSFORM` is set (so the next op reuses it, as in `mul(X, D, D, ARG1_TRANSFORM)` followed by `square(X, X)`), or into scratch. `&a == &b` is a squaring with one forward transform.
+3. Pointwise product, inverse transform, rounding to `Z`, error record (§5).
+4. Constants in the order of `GMPModelArithmetic`: `((a*b) [+addin]) [*mulby] [+postaddin]`, addin and postaddin only under `CONST_ADDIN`, mulby only under `CONST_MULBY`. mulby is applied to normalized digits in int64 and normalized again.
+5. Careful mode (`carefully()`, `set_next_ops_carefully()`, Reliable replays): split each digit `d = h*S + l`, `S = 2^ceil(bits/2)`, round `hh`, `hl + lh` (summed in the frequency domain) and `ll` separately and recombine `(hh*S + (hl+lh))*S + ll` in int64. This lowers the round-off by about `S^2`. It is not exact for any data: careful ops are recorded and checked too.
+
+`START_NEXT_TRANSFORM`, `ARGn_PRESERVE` and the `NORMALIZE_*` flags are accepted and have no effect: the digits are always valid and always normalized.
+
+**Normalization** (`DwtLayout::normalize`) is exact and balanced: `carry = floor((X + B/2)/B)`, the carry out of the top word wraps into word 0 as `-c*q`, and passes repeat until no carry is left. With `c > 0` there are `k*b^n` balanced digit vectors for `N0 = k*b^n + c` residues, so `c` residues have no strictly balanced representation; wrapping one of them flips the value from just above the range to just below it. When a single wrap flips the sign of the top carry, the top digit is left just outside the balanced range instead (found by `test_dwt`; before the fix such values made `normalize` throw "normalization does not converge").
+
+`add`, `sub`, `neg`, `mul(int32)`, `init`, `copy` work on the digits and normalize. `cmp`, `to_Giant`, `to_string` convert exactly through GMP. The composites (`addmul`, `muladd`, `mulmuladd`, ...) and the optional part (`div`, `inv`, `gcd`, `mod`) use the `ModelArithmetic` defaults.
+
+## 5. Error detection
+
+- Every product updates a device-style **error record** (`DwtErrorRecord`): the maximum round-off of normal and of careful ops, the first op (Reliable op counter) whose round-off exceeded `SUSPECT_ROUNDOFF = 0.35`, and a careful-failed flag.
+- **Hard limit at sync points**: `to_Giant`, `serialize` and `cmp` (through `to_Giant`) call `check_errors()`, which clears the record and throws `ArithmeticException` if a round-off above `HARD_ROUNDOFF = 0.42` was recorded. `Task::run` catches it, restarts from the last state and eventually moves to the next transform length. Checkpoints are written through `serialize`, so a bad value never replaces a good state.
+- **Deferred Reliable** (`ReliableDwtRefArithmetic`): ops are not synchronized one by one. `check()`, called by `Task` at every commit, reads the record: a careful op above the threshold sets `failure_flag` (Task moves to the next length); otherwise the first normal op above the threshold is added to `_suspect_ops` and `restart_flag` is set. Task restarts from the last state and the suspect op is replayed carefully with all its options. Every restart adds a new suspect op, so the loop terminates.
+
+## 6. Length selection and the round-off predictor
+
+`DwtLayout::select_length(k, b, n, c, skip, safety_margin)`:
+- candidates are even `L <= max(4n, 256)` with `L/2 = 2^a*3^b*5^c`;
+- `is_valid_length` also requires every serialized word to fit the 31-bit word of gwnum's format (`b^(small_width+1) < 2^31`) and the top word base `k*b^{w_{L-1}} < 2^31`;
+- a candidate is accepted if `predict_roundoff * TAIL_FACTOR (1.4) <= MAX_ROUNDOFF (0.35) - safety_margin`;
+- `skip` (the arithmetic's `next_transform`) skips accepted candidates. If none is left, `ArithmeticException("DWT: no transform length found.")`.
+
+`predict_roundoff` is empirical (random data, reference engine), made at least 2x (1 bit) more conservative than every measurement:
+
+    bpw = n*log2(b)/L
+    log2 err = 2*bpw + 0.5*log2(L) + max(1.37*log2 b - 50.4, 1.66*log2 b - 53.1, 2*log2 b - 56.0)
+             + gwnum layout: log2 k + log2|c| + clamp(log2|c| - 3.5, 0, 3.7) + 2.7
+               ceil layout:  2*log2 k + log2|c| + clamp(log2|c| - 16, 0, 3) - 2.0
+    if |c| > 512: log2 err = max(log2 err, -54.84 + 1.724*log2|c| + 0.789*log2 L + 1.942*bpw
+                                             + 0.836*log2 k + 1.483*log2 b + 3.431*[gwnum layout])
+
+The `|c|` terms were refitted with `test_dwt only=roundoff dump` on 12953 lengths (b = 2, 3, 10, 654, 65537; k = 1, 3, 101, 251, 2^20-3; |c| from 1 to 2^29-1; N of 3000 and 12000 bits). The earlier model, fitted for `|c| <= 7`, underestimated `|c| >= 31` by up to 22x, and the grid test found silent wrong results with `|c| = 1625`. For `|c| <= 7`, the predictor and so the selected lengths are unchanged.
+
+`test_dwt only=roundoff` checks the predictor against fresh measurements at the selected length and at the next shorter lengths. The constants are specific to this engine and should be re-measured for a GPU engine (other FFT radices and precision).
+
+## 7. Serialization
+
+Format (the one gwnum writes, so checkpoints, proofs and `-test` work across backends):
+- 6 header words: flags byte (`IRRATIONAL = 1`, `GENERALMOD = 2`, `MMGW_MOD = 4`), small width in byte 1, `[1] = b`, `[2] = L`, `[3] = number of words`, `[4..5] = k` (uint64);
+- then one word per FFT word: `(value << 1) | big_word_bit` (no flag bit for a rational layout, `n % L == 0`, `k = 1`, `|c| = 1`).
+
+The value semantics are gwnum's: the words hold `V = x/k`, in gwnum's layout. In the ceil layout `serialize()` re-blocks the exact value into gwnum's layout.
+
+Reading (`DwtLayout::deserialize`):
+- **Same layout** (same flags, small width, `L` and word count): the big-word flags are checked word by word (a mismatch throws, in release builds too) and the digits are copied directly.
+- **Anything else with the same b and k** (other length, gwnum data, zero-padded gwnum data, ceil layout): the value is evaluated exactly from the words and their own flags and split again.
+- **GENERALMOD** (true value, written by a generic-modulus gwnum state, which uses base 2): read in any base, k is ignored, and the value is converted with `k^-1`. Reading it with a different base used to throw; `test_dwt` found it.
+- Rejected with `ArithmeticException`: invalid header, different b or k (non-GENERALMOD), truncated data, MMGW data.
+
+Cross-backend behaviour (measured by `test_dwt only=gwnum`):
+- gwnum to dwtref: always works, including generic-modulus (GENERALMOD) and zero-padded gwnum states.
+- dwtref to gwnum: works when gwnum's length is at least dwtref's. Otherwise gwnum throws "Can't deserialize to smaller transform." A generic-modulus gwnum state throws "Can't deserialize." for IBDWT data of another base (gwnum does no radix conversion). Both are loud, not silent.
+- gwnum's own direct path only asserts the big-word flags in debug builds. dwtref therefore always writes gwnum's exact big-word pattern; with the earlier `ceil(n*j/L)` layout gwnum loaded dwtref checkpoints silently wrong. A remaining theoretical hazard: a zero-padded gwnum state with the same length and the same small width as dwtref's data would load it directly; this needs `small_width = 0` and was not seen.
+
+## 8. Method mapping
+
+| `ModelState` / `ModelArithmetic` | dwtref |
+|---|---|
+| `setup(k, b, n, c[, factor])` | `select_length`, `DwtLayout::init`, `DwtRefEngine::init`; description "DWT reference (CPU), negacyclic/cyclic transform length L, predicted max roundoff ..." |
+| `setup(Giant)` | throws `ArithmeticException("dwtref: generic modulus not supported.")` |
+| `force_mod_type != Default` | throws |
+| `transform_length`, `is_near_transform_limit(pct)` | `L`; predicted round-off times the tail factor against `0.35*(1 - pct/100)` |
+| `ops()` | transforms / 2 |
+| `set_next_ops_carefully(n)` | next `n` muls run carefully |
+| `set_const_addin/postaddin/mulby` | base class values, applied in `apply_constants` |
+| `alloc/free/copy/move` | digit vectors from a per-state pool |
+| `init(int32/string/Giant/SerializedModel)` | `add_constant` / `residue_to_digits` / `deserialize` |
+| `to_Giant/to_string/cmp` | `check_errors`, `digits_to_residue`, reduce mod N |
+| `serialize` | `check_errors`, `DwtLayout::serialize` |
+| `transform/untransform` | cache / drop the forward transform; the digits stay valid |
+| `add/sub/neg/mul(int32)` | digit arithmetic and `normalize` (`max_int_mul = 2^20`) |
+| `mul(a, b, res, options)`, `square` | §4; `max_max_const_mulby = 2^16` |
+| `carefully()` | `CarefulDwtRefArithmetic` |
+| `create_reliable_arithmetic()` | `ReliableDwtRefArithmetic` (§5) |
+| composites, `div/inv/gcd/mod` | `ModelArithmetic` defaults |
+
+## 9. Supported subset and limits
+
+`DwtLayout::check_number` (setup throws `ArithmeticException`):
+- `1 <= k < 2^51`, `2 <= b < 2^32`, `1 <= n < 2^31`, `0 < |c| < 2^30`, `gcd(k, c) = 1`.
+
+Length limits (no length up to `max(4n, 256)` means "DWT: no transform length found."):
+- every word must fit gwnum's 31-bit serialized word: `b^(small_width+1) < 2^31` and `k*b^{w_{L-1}} < 2^31`. In practice `k < 2^31`, and for b = 654 roughly `k < 3*10^6`;
+- the predicted round-off must fit, which limits large `k*|c|` and large `b` at a given size.
+
+What the grid of `test_dwt` (N of about 48, 400, 3000 and 12000 bits) found supported:
+- every number with `b <= 654`, `k <= 251` and any `c` in {+1, -1, +3, -7, +1625, -1625}, except `251*{594,654}^1300+-1625` (12000 bits): no length;
+- `k = 2^20-3`: small and some medium sizes only; `k = 2^31-1`: none;
+- `b = 65537`: most sizes; `b = 1000003`: small sizes with `k <= 29` only.
+
+Not supported: generic moduli (`setup(Giant)`), forced Montgomery/Barrett, zero-padded transforms (large `k*|c|`), 64-bit serialization for huge k. PRST reports "FFT setup error" for these in normal runs. The `-test` harness does not catch the exception and aborts (the `freeform` subset, and custom inputs such as `10957126745325*2^123-1` with `k >= 2^31`).
+
+Adversarial data: digit vectors with every digit at `+-B/2` (coherent, the worst case for an FFT) exceed the hard limit at the selected length for many numbers (round-off 0.42 to 0.5, detected, never silent in the final test run). Random-looking data, which is what PRST computes, stays below the prediction.
+
+## 10. Building and testing
+
+All targets are in `src/linux64/Makefile` of PRST; plain `make` is unchanged.
+
+```
+make dwtref      # prst-dwtref: PRST with the "dwtref" arithmetic registered
+make dwt-test    # test_dwt: the differential test (links gwnum for cross-loading)
+```
+
+Header dependencies are not tracked: after changing `dwt_layout.h` or `arith_dwtref.h`, remove `dwt_layout.o arith_dwtref.o test_dwt.o`.
+
+### test_dwt
+
+```
+./test_dwt [quick] [seed=N] [only=<section>] [dump] [v]
+```
+
+It compares every result with `GMPModelArithmetic` exactly (through `to_Giant`, mod N), prints a table per section and exits with 1 on any failure. Sections:
+
+| section | what |
+|---|---|
+| `limits` | the limits of §9 throw `ArithmeticException`: k, b, n, c out of range, `gcd(k, c) > 1`, no length, a factor that does not divide, `setup(Giant)`, forced mod type, `next_transform` past the last length, invalid lengths |
+| `grid` | b in {2, 3, 5, 6, 10, 12, 594, 654, 65537, 1000003}, k in {1, 3, 29, 101, 144, 251, 2^20-3, 2^31-1}, c in {+1, -1, +3, -7, +-1625}, N of about 48/400/3000/12000 bits. Per number: 300 random ops (every op and option combination PRST uses, constants changed per op, aliasing, FFT-domain inputs, composites, `carefully()`, `set_next_ops_carefully`, serialization round trip, `cmp`, `inv`/`div`, edge values 0, 1, N-1, N, N+1, 2N-1, b^m, k*b^m, negative, and residues at the edge of the balanced range), a Fermat chain with mul-by-const and careful head and tail plus Gerbicz-Li products, a Lucas V chain with addin/postaddin, and adversarial inputs |
+| `larger` | N up to 100000 bits, known factors |
+| `boundaries` | n on both sides of length class boundaries |
+| `serialization` | round trips between `next_transform` 0, 1, 2 in all directions, rejected headers, GENERALMOD data, empty data |
+| `gwpattern` | gwnum's big-word flags against `DwtGwPattern` and `DwtLayout`, up to CRUS sizes (29/101/251*654^~331k+1) |
+| `gwnum` | gwnum to dwtref and back, gwnum and dwtref each at `next_transform` 0 and 1 |
+| `reliable` | the deferred Reliable protocol with safety margins 0, -2 and -5 (forces suspect ops and careful replays) |
+| `roundoff` | the predictor bounds the measured round-off; `dump` prints the data used for fitting |
+
+The full run takes about 4 minutes on one core; `quick` about 2 seconds.
+
+### PRST's own tests with dwtref
+
+```
+prst-dwtref -test 321plus -arithmetic dwtref       # also 321minus, b5plus, b5minus, error
+prst-dwtref -test "4713*2^4713+1" -arithmetic dwtref -log debug    # prints the raw certificate RES64
+```
+
+The `special`, `prime`, `deterministic` and `gfn13` subsets contain numbers of 100K to 1.3M bits, far too slow for the reference FFT. Their small KBNC cases can be run one by one as custom inputs and compared with `src/test.data` (raw certificate from `-test <expr> -log debug`, composite RES64 and deterministic results from a normal run, which writes `result.txt`).
