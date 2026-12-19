@@ -1721,6 +1721,21 @@ namespace
     }
 }
 
+namespace
+{
+    const std::vector<std::pair<std::string, void(*)()>> all = {
+        { "limits", section_limits }, { "grid", section_grid }, { "larger", section_larger }, { "boundaries", section_boundaries },
+        { "serialization", section_serialization }, { "gwpattern", section_gwpattern }, { "gwnum", section_gwnum }, { "reliable", section_reliable }, { "roundoff", section_roundoff } };
+
+    void usage()
+    {
+        std::string names;
+        for (auto& s : all)
+            names += (names.empty() ? "" : "|") + s.first;
+        printf("Usage: test_dwt [quick] [seed=N] [only=%s] [dump] [v]\n", names.data());
+    }
+}
+
 int main(int argc, char *argv[])
 {
     uint64_t seed = 12345;
@@ -1740,9 +1755,15 @@ int main(int argc, char *argv[])
             only = arg.substr(5);
         else
         {
-            printf("Usage: test_dwt [quick] [seed=N] [only=limits|grid|larger|boundaries|serialization|gwpattern|gwnum|reliable|roundoff] [dump] [v]\n");
+            usage();
             return 2;
         }
+    }
+    if (!only.empty() && std::none_of(all.begin(), all.end(), [&](const std::pair<std::string, void(*)()>& s) { return s.first == only; }))
+    {
+        printf("Unknown section \"%s\".\n", only.data());
+        usage();
+        return 2;
     }
     rng.seed(seed);
 
@@ -1758,9 +1779,6 @@ int main(int argc, char *argv[])
     g_gmp->max_const_mulby = 4096;
     printf("test_dwt: seed %llu, %s mode, gwnum %s\n", (unsigned long long)seed, quick ? "quick" : "full", g_gwnum != nullptr ? "available" : "not available");
 
-    std::vector<std::pair<std::string, void(*)()>> all = {
-        { "limits", section_limits }, { "grid", section_grid }, { "larger", section_larger }, { "boundaries", section_boundaries },
-        { "serialization", section_serialization }, { "gwpattern", section_gwpattern }, { "gwnum", section_gwnum }, { "reliable", section_reliable }, { "roundoff", section_roundoff } };
     for (auto& s : all)
         if (only.empty() || only == s.first)
         {
@@ -1771,14 +1789,21 @@ int main(int argc, char *argv[])
 
     printf("\n%-16s %8s %8s %8s %8s\n", "section", "passed", "failed", "skipped", "seconds");
     int failed = 0;
+    int passed = 0;
     for (auto& s : sections)
     {
         printf("%-16s %8d %8d %8d %8.1f\n", s.name.data(), s.passed, s.failed, s.skipped, s.seconds);
         failed += s.failed;
+        passed += s.passed;
     }
     for (auto& s : sections)
         for (auto& note : s.notes)
             printf("note [%s] %s\n", s.name.data(), note.data());
+    if (passed == 0)
+    {
+        printf("\nNo dwtref checks ran.\n");
+        return 1;
+    }
     printf(failed == 0 ? "\nAll dwtref tests passed.\n" : "\n%d dwtref checks FAILED.\n", failed);
     return failed == 0 ? 0 : 1;
 }
