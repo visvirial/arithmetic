@@ -83,6 +83,18 @@ namespace arithmetic
         double to_double() const { return hi + lo; }
     };
 
+    // Word layout of gwnum: b-per-word beta = (n + log_b(k))/L, word j is big if the 96-bit fixed point
+    // counter (1 - 2^-96) + j*frac(beta) carries into the integer part when frac(beta) is added.
+    struct DwtGwPattern
+    {
+        uint32_t small_width = 0; // floor(beta)
+        uint32_t frac[3] = { 0, 0, 0 }; // frac(beta)*2^96, most significant limb first
+
+        DwtGwPattern(uint64_t k, uint64_t b, uint64_t n, int L);
+        // Exponent of word j, j in [0, L]: j*small_width + number of big words before j.
+        uint64_t exponent(uint64_t j) const;
+    };
+
     class DwtLayout
     {
     public:
@@ -96,7 +108,7 @@ namespace arithmetic
 
         // Validity limits of section 4.6 that do not depend on the length. Empty string if valid.
         static std::string check_number(uint64_t k, uint64_t b, uint64_t n, int64_t c);
-        // True if a transform of L real words can be used: even L, L/2 is 2^a*3^b*5^c, top word fits int32 serialization.
+        // True if a transform of L real words can be used: even L, L/2 is 2^a*3^b*5^c, words fit int32 serialization.
         static bool is_valid_length(uint64_t k, uint64_t b, uint64_t n, int64_t c, int L);
         // Conservative predicted maximum round-off of one random squaring at length L.
         static double predict_roundoff(uint64_t k, uint64_t b, uint64_t n, int64_t c, int L);
@@ -114,15 +126,19 @@ namespace arithmetic
         int L() const { return _L; }
         const Giant& N0() const { return _N0; }
 
-        uint64_t exponent(int j) const { return _e[j]; } // e_j = ceil(n*j/L), e_L = n
+        // Word exponents e_j, e_L = n. If gwnum_layout(), e_j for j < L is gwnum's layout and the top
+        // word is short. Otherwise e_j = ceil(n*j/L) and the top word is k times longer.
+        uint64_t exponent(int j) const { return _e[j]; }
         int width(int j) const { return _w[j]; } // w_j = e_{j+1} - e_j
         int64_t base(int j) const { return _base[j]; } // b^{w_j}, times k for the top word
-        int small_width() const { return (int)(_n/_L); }
-        bool is_big_word(int j) const { return _w[j] > small_width(); }
+        bool gwnum_layout() const { return _gwnum_layout; }
+        // Serialized words always follow gwnum's layout.
+        int small_width() const { return (int)_gw_small; }
+        bool is_big_word(int j) const { return _gw_e[j + 1] - _gw_e[j] > _gw_small; }
         bool is_rational() const { return _n%_L == 0 && _k == 1 && std::abs(_c) == 1; }
         int64_t max_base() const { return _max_base; }
 
-        // Weight a_j = b^(e_j - n*j/L) * (|c|/k)^(j/L) in double-double.
+        // Weight a_j = b^((e_j*L - n*j)/L) * (|c|/k)^(j/L) in double-double.
         const std::vector<DwtDD>& weights() const { return _weights; }
         // cos(pi*mult*t/den), sin(pi*mult*t/den) for t in [0, count), in double-double.
         static void unit_roots(int64_t mult, int64_t den, int count, std::vector<DwtDD>& cs, std::vector<DwtDD>& sn);
@@ -157,7 +173,10 @@ namespace arithmetic
         int64_t _c = 0;
         int _L = 0;
         Giant _N0;
+        bool _gwnum_layout = false;
         std::vector<uint64_t> _e;
+        uint64_t _gw_small = 0;
+        std::vector<uint64_t> _gw_e; // gwnum's word exponents, used by serialization
         std::vector<int> _w;
         std::vector<int64_t> _base;
         int64_t _max_base = 0;

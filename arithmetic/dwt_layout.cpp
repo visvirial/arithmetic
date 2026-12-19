@@ -17,6 +17,7 @@ namespace arithmetic
         const int SERIALIZE_HEADER_SIZE = 6;
 
         const DwtDD DD_PI(3.141592653589793116e+00, 1.224646799147353207e-16);
+        const DwtDD DD_LN2(6.931471805599452862e-01, 2.319046813846299558e-17);
 
         struct Mpz
         {
@@ -63,6 +64,34 @@ namespace arithmetic
                 res *= b;
             }
             return res < limit ? res : 0;
+        }
+
+        double dd_floor(const DwtDD& a)
+        {
+            double f = std::floor(a.hi);
+            if (f == a.hi && a.lo < 0)
+                f -= 1;
+            return f;
+        }
+
+        // Natural logarithm of an integer x < 2^53.
+        DwtDD dd_log(uint64_t x)
+        {
+            int e;
+            double m = std::frexp((double)x, &e);
+            DwtDD dm(2*m);
+            e--;
+            // log(m) = 2*atanh(z), z = (m - 1)/(m + 1) <= 1/3
+            DwtDD z = (dm - DwtDD(1.0))/(dm + DwtDD(1.0));
+            DwtDD z2 = z*z;
+            DwtDD term = z;
+            DwtDD sum = z;
+            for (int i = 1; i < 60 && std::abs(term.hi) > 1e-40; i++)
+            {
+                term = term*z2;
+                sum = sum + term/DwtDD((double)(2*i + 1));
+            }
+            return DwtDD(2.0)*sum + DwtDD((double)e)*DD_LN2;
         }
 
         DwtDD dd_pow(DwtDD x, uint64_t e)
@@ -162,6 +191,31 @@ namespace arithmetic
                 for (int i = 0; i < T && u*T + i < count; i++)
                     res[u*T + i] = hi*lo[i];
         }
+    }
+
+    DwtGwPattern::DwtGwPattern(uint64_t k, uint64_t b, uint64_t n, int L)
+    {
+        DwtDD lambda = k == 1 ? DwtDD(0.0) : dd_log(k)/dd_log(b);
+        DwtDD beta = (DwtDD::from_int((int64_t)n) + lambda)/DwtDD((double)L);
+        double floor_beta = dd_floor(beta);
+        small_width = (uint32_t)floor_beta;
+        DwtDD f = beta - DwtDD(floor_beta);
+        for (int i = 0; i < 3; i++)
+        {
+            f = f*DwtDD(4294967296.0);
+            double limb = std::min(std::max(dd_floor(f), 0.0), 4294967295.0);
+            frac[i] = (uint32_t)limb;
+            f = f - DwtDD(limb);
+        }
+    }
+
+    uint64_t DwtGwPattern::exponent(uint64_t j) const
+    {
+        // Integer part of (2^96 - 1) + j*frac, j < 2^31.
+        uint64_t t = j*frac[2] + 0xFFFFFFFFULL;
+        t = j*frac[1] + 0xFFFFFFFFULL + (t >> 32);
+        t = j*frac[0] + 0xFFFFFFFFULL + (t >> 32);
+        return j*small_width + (t >> 32);
     }
 
     struct DwtLayout::Impl
@@ -274,11 +328,20 @@ namespace arithmetic
         if (m != 1)
             return false;
         // Every serialized word must fit 31 bits with the big word flag: |d| <= B/2 < 2^30.
-        uint64_t w_max = (n + L - 1)/L;
-        if (power_below(b, w_max, 1ULL << 31) == 0)
+        DwtGwPattern gw(k, b, n, L);
+        bool has_big = gw.frac[0] != 0 || gw.frac[1] != 0 || gw.frac[2] != 0;
+        if (power_below(b, gw.small_width + (has_big ? 1 : 0), 1ULL << 31) == 0)
             return false;
-        uint64_t w_top = n - (n*(L - 1) + L - 1)/L;
-        uint64_t B_top = power_below(b, w_top, 1ULL << 31);
+        uint64_t e_top = gw.exponent(L - 1);
+        if (e_top > n)
+        {
+            // Own layout e_j = ceil(n*j/L).
+            uint64_t w_max = (n + L - 1)/L;
+            if (power_below(b, w_max, 1ULL << 31) == 0)
+                return false;
+            e_top = (n*(L - 1) + L - 1)/L;
+        }
+        uint64_t B_top = power_below(b, n - e_top, 1ULL << 31);
         if (B_top == 0 || k >= (1ULL << 31)/B_top)
             return false;
         return true;
@@ -286,19 +349,24 @@ namespace arithmetic
 
     double DwtLayout::predict_roundoff(uint64_t k, uint64_t b, uint64_t n, int64_t c, int L)
     {
-        // Empirical model, made about 2x more conservative than the measurements it is fitted to.
-        // The output scale k/a_m reaches k*max(k,|c|)/|c| and the weighted inputs reach |c|*B,
-        // so the error grows like k*max(k,|c|). The spread of the fractional weights and the b^delta
-        // factor of the products grow with b. Three fits, the largest one is used:
-        // (1) the b=654 prototype measurements (section 5 of the design) and the classic b=2 limits;
-        // (2) b=654 and b=65537 measured with the reference engine;
-        // (3) the worst b=65537 lengths, where the error jumps once n/L > 1/2.
+        // Empirical model, fitted to random squarings with the reference engine
+        // (b = 2, 3, 5, 10, 12, 594, 654, 65537; k = 1..2^20; |c| = 1..7; n = 3000..200000)
+        // and made 2x more conservative than the worst measurement.
+        // The spread of the fractional weights and the b^delta factor of the products grow with b,
+        // three fits of that term are combined. The output scale k/a_m grows with k: linearly with
+        // gwnum's layout, where the top word is short, and quadratically with ceil(n*j/L),
+        // where the top word is k times longer.
         double log2b = std::log2((double)b);
         double bpw = (double)n*log2b/L;
         double log2k = std::log2((double)k);
-        double log2kc = std::max(log2k, std::log2((double)std::abs(c)));
-        double common = 2*bpw + 0.95*(log2k + log2kc) + 0.5*std::log2((double)L);
-        double log2err = std::max(std::max(common + 1.37*log2b - 50.4, common + 1.66*log2b - 53.1), common + 2*log2b - 56.0);
+        double log2c = std::log2((double)std::abs(c));
+        double log2err = 2*bpw + 0.5*std::log2((double)L);
+        log2err += std::max(std::max(1.37*log2b - 50.4, 1.66*log2b - 53.1), 2*log2b - 56.0);
+        DwtGwPattern gw(k, b, n, L);
+        if (gw.exponent(L - 1) <= n)
+            log2err += log2k + log2c + 2.7;
+        else
+            log2err += 2*log2k + log2c - 2.0;
         return std::exp2(log2err);
     }
 
@@ -345,11 +413,19 @@ namespace arithmetic
         _c = c;
         _L = L;
 
+        DwtGwPattern gw(k, b, n, L);
+        _gw_small = gw.small_width;
+        _gw_e.resize(L + 1);
+        for (int j = 0; j <= L; j++)
+            _gw_e[j] = gw.exponent(j);
+        // gwnum's layout puts about log_b(k) more digits into the words below the top word,
+        // so the top word base k*b^(n - e_{L-1}) is short. Possible only if e_{L-1} <= n.
+        _gwnum_layout = _gw_e[L - 1] <= n;
         _e.resize(L + 1);
         _w.resize(L);
         _base.resize(L);
         for (int j = 0; j <= L; j++)
-            _e[j] = (n*(uint64_t)j + L - 1)/L;
+            _e[j] = _gwnum_layout ? (j < L ? _gw_e[j] : n) : (n*(uint64_t)j + L - 1)/L;
         _max_base = 0;
         for (int j = 0; j < L; j++)
         {
@@ -373,9 +449,12 @@ namespace arithmetic
         if (mpz_invert(_impl->kinv.v, _impl->kinv.v, N0) == 0)
             throw ArithmeticException("DWT: k is not invertible.");
 
-        // a_j = b^(t_j/L) * (|c|/k)^(j/L), t_j = e_j*L - n*j in [0, L).
+        // a_j = b^(t_j/L) * (|c|/k)^(j/L), t_j = e_j*L - n*j >= 0 (below L for e_j = ceil(n*j/L)).
         std::vector<DwtDD> b_powers, r_powers;
-        dd_power_table(dd_root(b, 1, L), L, b_powers);
+        uint64_t max_t = 0;
+        for (int j = 0; j < L; j++)
+            max_t = std::max(max_t, _e[j]*L - n*j);
+        dd_power_table(dd_root(b, 1, L), (int)max_t + 1, b_powers);
         dd_power_table(dd_root((uint64_t)std::abs(c), k, L), L, r_powers);
         _weights.resize(L);
         for (int j = 0; j < L; j++)
@@ -500,6 +579,26 @@ namespace arithmetic
 
     void DwtLayout::serialize(const int64_t* d, std::vector<uint32_t>& res) const
     {
+        std::vector<int64_t> words;
+        if (!_gwnum_layout)
+        {
+            // Re-block into gwnum's layout, the top word takes the rest.
+            Mpz V;
+            _impl->eval(_b, d, _e.data(), 0, _L, V.v);
+            mpz_mod(V.v, V.v, _impl->N0.v);
+            words.resize(_L);
+            _impl->split(_b, V.v, _gw_e.data(), 0, _L, words.data());
+            for (int j = 0; j < _L - 1; j++)
+            {
+                int64_t B = (int64_t)power_below(_b, _gw_e[j + 1] - _gw_e[j], 1ULL << 62);
+                if (words[j] >= B - B/2)
+                {
+                    words[j] -= B;
+                    words[j + 1]++;
+                }
+            }
+            d = words.data();
+        }
         res.assign(SERIALIZE_HEADER_SIZE + _L, 0);
         bool irrational = !is_rational();
         for (int j = 0; j < _L; j++)
@@ -540,32 +639,13 @@ namespace arithmetic
             throw ArithmeticException("DWT: can't deserialize, truncated data.");
         if (!general_mod && k != _k)
             throw ArithmeticException("DWT: can't deserialize, different k.");
-        const uint32_t* words = data + SERIALIZE_HEADER_SIZE;
-
-        // Same layout: direct copy, the big word flags are checked.
-        if (irrational == !is_rational() && !general_mod && header[1] == small_width() && data[2] == (uint32_t)_L && limit == (uint32_t)_L)
-        {
-            for (int j = 0; j < _L; j++)
-            {
-                int32_t val = (int32_t)words[j];
-                if (irrational)
-                {
-                    if (((val & 1) != 0) != is_big_word(j))
-                        throw ArithmeticException("DWT: can't deserialize, big word mismatch.");
-                    val >>= 1;
-                }
-                d[j] = val;
-            }
-            normalize(d);
-            return;
-        }
-
-        // Any other length: evaluate the value exactly and re-block it.
         if (limit == 0)
         {
             std::fill(d, d + _L, 0);
             return;
         }
+
+        const uint32_t* words = data + SERIALIZE_HEADER_SIZE;
         std::vector<int64_t> vals(limit);
         std::vector<uint64_t> e(limit + 1);
         e[0] = 0;
@@ -582,6 +662,21 @@ namespace arithmetic
             vals[i] = val;
             e[i + 1] = e[i] + bs;
         }
+
+        // Same layout: the big word flags must match, then the words are copied directly.
+        if (irrational == !is_rational() && !general_mod && header[1] == small_width() && data[2] == (uint32_t)_L && limit == (uint32_t)_L)
+        {
+            if (!std::equal(e.begin(), e.end(), _gw_e.begin()))
+                throw ArithmeticException("DWT: can't deserialize, big word mismatch.");
+            if (_gwnum_layout)
+            {
+                std::copy(vals.begin(), vals.end(), d);
+                normalize(d);
+                return;
+            }
+        }
+
+        // Any other layout: evaluate the value exactly and re-block it.
         Mpz r;
         _impl->eval(_b, vals.data(), e.data(), 0, (int)limit, r.v);
         Giant V;
