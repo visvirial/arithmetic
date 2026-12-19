@@ -143,8 +143,10 @@ namespace arithmetic
         // cos(pi*mult*t/den), sin(pi*mult*t/den) for t in [0, count), in double-double.
         static void unit_roots(int64_t mult, int64_t den, int count, std::vector<DwtDD>& cs, std::vector<DwtDD>& sn);
 
-        // Exact, strictly balanced normalization of digits d[0..L-1] modulo N0.
+        // Exact, balanced normalization of digits d[0..L-1] modulo N0.
         // Carry out of the top word is in units of k*b^n == -c and wraps into word 0.
+        // With c > 0, c residues have no strictly balanced representation: their top digit is left
+        // just outside the balanced range.
         void normalize(int64_t* d) const;
         // d += rep(s), where rep(s) == s*k^-1 mod N0. Not normalized.
         void add_constant(int64_t s, int64_t* d) const;

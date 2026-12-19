@@ -524,6 +524,14 @@ namespace arithmetic
                 carry = floor_div(X + B/2, B);
                 d[j] = X - carry*B;
             }
+            if (pass > 0 && (q == 1 || q == -1) && carry != 0 && (carry > 0) != (q > 0))
+            {
+                // Wrapping once moved the value from above the balanced range to below it (or back):
+                // the residue has no strictly balanced representation, there are k*b^n of them
+                // for N0 = k*b^n + c residues. Keep the top digit just outside the range.
+                d[_L - 1] += carry*_base[_L - 1];
+                carry = 0;
+            }
             wrap += carry;
             if (wrap == 0)
                 break;
