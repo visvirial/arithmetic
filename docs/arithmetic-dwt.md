@@ -66,9 +66,12 @@ The round-off of a product is `max |z - rint(z)|` over all outputs (`DwtRefEngin
 
 ## 5. Error detection
 
-- Every product updates a device-style **error record** (`DwtErrorRecord`): the maximum round-off of normal and of careful ops, the first op (Reliable op counter) whose round-off exceeded `SUSPECT_ROUNDOFF = 0.35`, and a careful-failed flag.
+- Every product updates a device-style **error record** (`DwtErrorRecord`): the maximum round-off of normal and of careful ops, the number of normal ops whose round-off exceeded `SUSPECT_ROUNDOFF = 0.35` with the first `MAX_BAD_OPS = 8` of them (Reliable op counter), and a careful-failed flag.
 - **Hard limit at sync points**: `to_Giant`, `serialize` and `cmp` (through `to_Giant`) call `check_errors()`, which clears the record and throws `ArithmeticException` if a round-off above `HARD_ROUNDOFF = 0.42` was recorded. `Task::run` catches it, restarts from the last state and eventually moves to the next transform length. Checkpoints are written through `serialize`, so a bad value never replaces a good state.
-- **Deferred Reliable** (`ReliableDwtRefArithmetic`): ops are not synchronized one by one. `check()`, called by `Task` at every commit, reads the record: a careful op above the threshold sets `failure_flag` (Task moves to the next length); otherwise the first normal op above the threshold is added to `_suspect_ops` and `restart_flag` is set. Task restarts from the last state and the suspect op is replayed carefully with all its options. Every restart adds a new suspect op, so the loop terminates.
+- **Deferred Reliable** (`ReliableDwtRefArithmetic`): ops are not synchronized one by one. `check()`, called by `Task` at every commit, reads the record:
+  - `failure_flag` (Task moves to the next length) if a careful op exceeded the threshold, a normal op exceeded `HARD_ROUNDOFF`, or more than `MAX_BAD_OPS` normal ops exceeded the threshold in the commit window. These mean the length is systematically too small; replaying one op at a time would cost one restart per op (an earlier version added only the first suspect op per commit: at a forced short length, `-check always` made 2363 restarts in 900 s without ever moving to a larger length, while the restarts of this path are not counted by `Task`);
+  - otherwise all recorded suspect ops are added to `_suspect_ops` and `restart_flag` is set. Task restarts from the last state and the suspect ops are replayed carefully with all their options.
+  Each restart either moves to the next length or adds at least one suspect op that is replayed carefully, so the loop terminates, and with a rare spike it costs one restart per affected window. The gwnum `Reliable` retries a non-aliased suspect op in place instead; the deferred protocol cannot, because it does not synchronize per op.
 
 ## 6. Length selection and the round-off predictor
 
@@ -84,10 +87,16 @@ The round-off of a product is `max |z - rint(z)|` over all outputs (`DwtRefEngin
     log2 err = 2*bpw + 0.5*log2(L) + max(1.37*log2 b - 50.4, 1.66*log2 b - 53.1, 2*log2 b - 56.0)
              + gwnum layout: log2 k + log2|c| + clamp(log2|c| - 3.5, 0, 3.7) + 2.7
                ceil layout:  2*log2 k + log2|c| + clamp(log2|c| - 16, 0, 3) - 2.0
+    ceil layout with n < L (zero-width words) and |c| > 512: infinite (never selected)
     if |c| > 512: log2 err = max(log2 err, -54.84 + 1.724*log2|c| + 0.789*log2 L + 1.942*bpw
-                                             + 0.836*log2 k + 1.483*log2 b + 3.431*[gwnum layout])
+                                             + 0.836*log2 k + 1.483*log2 b
+                                             + gwnum layout: 3.431, ceil layout with b = 2: 2.5)
 
 The `|c|` terms were refitted with `test_dwt only=roundoff dump` on 12953 lengths (b = 2, 3, 10, 654, 65537; k = 1, 3, 101, 251, 2^20-3; |c| from 1 to 2^29-1; N of 3000 and 12000 bits). The earlier model, fitted for `|c| <= 7`, underestimated `|c| >= 31` by up to 22x, and the grid test found silent wrong results with `|c| = 1625`. For `|c| <= 7`, the predictor and so the selected lengths are unchanged.
+
+The offset of 2.5 bits for the ceil layout with b = 2 was added after a review found the fit below the measurement for b = 2, k = 2 or 3 and `|c|` of 2^21 to 2^23 (bpw below `log2 k`, so many words have width 0): for example `2*2^2569+8684431` got L = 3000 with a predicted 0.25 and a measured 0.31 to 0.39, close to the 0.5 where results go wrong. A probe of 4032 ceil-layout lengths (k = 2..255, b = 2..654, `|c|` = 1625..2^29, 3000 and 12000 bits) found the fit at most 0.74 bits low with 10 random squarings per length, and 0.91 bits low with 30, always for b = 2 and k <= 3; for b = 2 and k >= 5 it is at least 1 bit high, and a second probe of b = 3..6, k = 2..5 (1224 lengths) found it at least 2.4 bits high, up to 11 bits for b = 654. So only b = 2 gets the offset. The full grid then found one more case outside these probes: `3*65537^25-1625` at L = 256 (ceil layout, n = 25, so 90% of the words have width 0) measures 0.42 against a predicted 0.24 and failed a Lucas chain with "roundoff exceeds the limit". The `|c|` term is not reliable with zero-width words, so ceil-layout lengths with `n < L` are rejected when `|c| > 512`. This also covers most of the b = 2 cases above. Such numbers (`2*2^2569+-8684431`, like `1*2^2570-8684431` in gwnum's layout, and `3*65537^25+-1625`) now get no length. `test_dwt only=roundoff` checks the 2x margin (or the rejection) at these points.
+
+The `|c| > 512` term is extrapolated in L: it was fitted at 3000 and 12000 bits only, and its `0.789*log2 L` grows faster than the measurements. At larger sizes it overestimates by orders of magnitude (`101*654^20000+1625` at L = 46656, ceil layout: predicted 8.05, measured 0.0012), so numbers with `|c| > 512` get no length above roughly 10^5 bits (§9). This is safe but limits the supported set; a refit needs measurements at 10^5 to 3*10^6 bits, preferably with the GPU engine whose constants will differ anyway.
 
 `test_dwt only=roundoff` checks the predictor against fresh measurements at the selected length and at the next shorter lengths. The constants are specific to this engine and should be re-measured for a GPU engine (other FFT radices and precision).
 
@@ -135,18 +144,21 @@ Cross-backend behaviour (measured by `test_dwt only=gwnum`):
 ## 9. Supported subset and limits
 
 `DwtLayout::check_number` (setup throws `ArithmeticException`):
-- `1 <= k < 2^51`, `2 <= b < 2^32`, `1 <= n < 2^31`, `0 < |c| < 2^30`, `gcd(k, c) = 1`.
+- `1 <= k < 2^51`, `2 <= b < 2^32`, `1 <= n < 2^31`, `0 < |c| < 2^30`, `gcd(k, c) = 1`;
+- `2*|c| < k*b^n` ("c too large for k*b^n"). With a larger `|c|` one wrap of the top carry moves the value by more than the balanced range and normalization does not converge (`41*3^10+4194304`, `1*2^20+1048577`); `c <= -k*b^n` would also give `N0 <= 0`. GMP handles these tiny numbers.
 
 Length limits (no length up to `max(4n, 256)` means "DWT: no transform length found."):
 - every word must fit gwnum's 31-bit serialized word: `b^(small_width+1) < 2^31` and `k*b^{w_{L-1}} < 2^31`. In practice `k < 2^31`, and for b = 654 roughly `k < 3*10^6`;
-- the predicted round-off must fit, which limits large `k*|c|` and large `b` at a given size.
+- the predicted round-off must fit, which limits large `k*|c|` and large `b` at a given size;
+- `|c| > 512` with a ceil-layout length that has zero-width words (`n < L`, k larger than about one word): rejected (§6). Together with the round-off limit of gwnum's layout this leaves small k with large `|c|` and very small `n` (for example `3*65537^25+-1625`, `2*2^2569+-8684431`) without a length;
+- `|c| > 512` above roughly 10^5 bits: no length, because the `|c|` term of the predictor is extrapolated (§6). For example `101*654^100000+-1625` (about 935k bits) is rejected although L = 233280 measures 0.003.
 
 What the grid of `test_dwt` (N of about 48, 400, 3000 and 12000 bits) found supported:
 - every number with `b <= 654`, `k <= 251` and any `c` in {+1, -1, +3, -7, +1625, -1625}, except `251*{594,654}^1300+-1625` (12000 bits): no length;
 - `k = 2^20-3`: small and some medium sizes only; `k = 2^31-1`: none;
 - `b = 65537`: most sizes; `b = 1000003`: small sizes with `k <= 29` only.
 
-Not supported: generic moduli (`setup(Giant)`), forced Montgomery/Barrett, zero-padded transforms (large `k*|c|`), 64-bit serialization for huge k. PRST reports "FFT setup error" for these in normal runs. The `-test` harness does not catch the exception and aborts (the `freeform` subset, and custom inputs such as `10957126745325*2^123-1` with `k >= 2^31`).
+Not supported: generic moduli (`setup(Giant)`), forced Montgomery/Barrett, zero-padded transforms (large `k*|c|`), 64-bit serialization for huge k. PRST reports "FFT setup error" for these in normal runs. The `-test` harness does not catch the exception and aborts through `std::terminate` (the `freeform` subset, and custom inputs such as `10957126745325*2^123-1` with `k >= 2^31`). Catching it there would change the default build (the harness is shared with gwnum), so this is left to a later milestone; see the list of subsets in §10.
 
 Adversarial data: digit vectors with every digit at `+-B/2` (coherent, the worst case for an FFT) exceed the hard limit at the selected length for many numbers (round-off 0.42 to 0.5, detected, never silent in the final test run). Random-looking data, which is what PRST computes, stays below the prediction.
 
@@ -178,8 +190,10 @@ It compares every result with `GMPModelArithmetic` exactly (through `to_Giant`, 
 | `serialization` | round trips between `next_transform` 0, 1, 2 in all directions, rejected headers, GENERALMOD data, empty data |
 | `gwpattern` | gwnum's big-word flags against `DwtGwPattern` and `DwtLayout`, up to CRUS sizes (29/101/251*654^~331k+1) |
 | `gwnum` | gwnum to dwtref and back, gwnum and dwtref each at `next_transform` 0 and 1 |
-| `reliable` | the deferred Reliable protocol with safety margins 0, -2 and -5 (forces suspect ops and careful replays) |
-| `roundoff` | the predictor bounds the measured round-off; `dump` prints the data used for fitting |
+| `reliable` | the deferred Reliable protocol with safety margins 0, -2, -5 and -10 (forces suspect ops, careful replays and `failure_flag`; a length that is far too small must end in `failure_flag`, not in one restart per op) |
+| `roundoff` | the predictor bounds the measured round-off, and keeps a 2x margin at the ceil-layout points of §6; `dump` prints the data used for fitting |
+
+An unknown section name prints the usage and exits with 2; a run in which no check passed exits with 1.
 
 The full run takes about 4 minutes on one core; `quick` about 2 seconds.
 
@@ -189,5 +203,7 @@ The full run takes about 4 minutes on one core; `quick` about 2 seconds.
 prst-dwtref -test 321plus -arithmetic dwtref       # also 321minus, b5plus, b5minus, error
 prst-dwtref -test "4713*2^4713+1" -arithmetic dwtref -log debug    # prints the raw certificate RES64
 ```
+
+Expected to pass: `321plus`, `321minus`, `b5plus`, `b5minus`, `error` and small custom KBNC inputs. `freeform` aborts (generic moduli, §9), so the design's acceptance criterion `prst -test all -arithmetic dwtref` does not hold for M1.
 
 The `special`, `prime`, `deterministic` and `gfn13` subsets contain numbers of 100K to 1.3M bits, far too slow for the reference FFT. Their small KBNC cases can be run one by one as custom inputs and compared with `src/test.data` (raw certificate from `-test <expr> -log debug`, composite RES64 and deterministic results from a normal run, which writes `result.txt`).
