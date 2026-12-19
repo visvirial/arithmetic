@@ -162,7 +162,8 @@ namespace arithmetic
 
         // gwnum-compatible serialization. d must be normalized.
         void serialize(const int64_t* d, std::vector<uint32_t>& res) const;
-        // Reads data written by this layout at any length, or by gwnum for the same k, b. Throws on other data.
+        // Reads data written by this layout at any length, by gwnum for the same k, b,
+        // or true-value (GENERALMOD) data in any base. Throws on other data.
         void deserialize(const uint32_t* data, size_t size, int64_t* d) const;
 
     private:

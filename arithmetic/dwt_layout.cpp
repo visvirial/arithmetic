@@ -641,7 +641,9 @@ namespace arithmetic
         memcpy(&k, data + 4, sizeof(uint64_t));
         if ((header[0] & SERIALIZE_FLAG_MMGW_MOD) != 0)
             throw ArithmeticException("DWT: can't deserialize MMGW data.");
-        if (data[1] != _b)
+        // True-value data of a generic modulus state may use another base (gwnum uses 2).
+        uint64_t data_b = data[1];
+        if (data_b < 2 || (!general_mod && data_b != _b))
             throw ArithmeticException("DWT: can't deserialize, different base.");
         if (limit > size - SERIALIZE_HEADER_SIZE)
             throw ArithmeticException("DWT: can't deserialize, truncated data.");
@@ -686,7 +688,13 @@ namespace arithmetic
 
         // Any other layout: evaluate the value exactly and re-block it.
         Mpz r;
-        _impl->eval(_b, vals.data(), e.data(), 0, (int)limit, r.v);
+        if (data_b == _b)
+            _impl->eval(_b, vals.data(), e.data(), 0, (int)limit, r.v);
+        else
+        {
+            Impl other; // separate cache of powers of data_b
+            other.eval(data_b, vals.data(), e.data(), 0, (int)limit, r.v);
+        }
         Giant V;
         mpz_to_giant(r.v, V);
         if (general_mod) // true value
