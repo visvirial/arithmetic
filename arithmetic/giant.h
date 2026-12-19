@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include "field.h"
 
 namespace arithmetic
