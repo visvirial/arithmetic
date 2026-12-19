@@ -1298,16 +1298,81 @@ namespace
     }
 
     // Deferred Reliable protocol: commit, check(), replay suspect ops carefully.
+    // check() decisions with an injected error record: a few suspect ops are replayed after a restart,
+    // a window that shows the length is too small sets failure_flag.
+    void reliable_protocol()
+    {
+        Pair p;
+        if (!p.setup({ 101, 654, 300, 1 }))
+        {
+            fail("101*654^300+1: rejected (" + p.error + ")");
+            return;
+        }
+        std::unique_ptr<ModelArithmetic> rel(p.ds->create_reliable_arithmetic());
+        Reliable* reliable = dynamic_cast<Reliable*>(rel.get());
+        DwtErrorRecord& record = p.dw().error_record();
+        Giant x0 = random_giant(p.N.bitlen() - 1);
+        NumModel X(rel.get());
+        rel->init(x0, X);
+        p.ga->init(x0, *p.G[0]);
+        reliable->reset();
+        std::vector<uint32_t> saved;
+        rel->serialize(X, saved);
+        const int ops = 100;
+
+        last_op = "reliable protocol: suspect ops";
+        for (int i = 0; i < ops; i++)
+            rel->square(X, X, ModelFlags::ARG1_TRANSFORM);
+        record.max_err = 0.38;
+        record.bad_op_count = 2;
+        record.bad_ops[0] = 10;
+        record.bad_ops[1] = 20;
+        reliable->check();
+        check(reliable->restart_flag() && !reliable->failure_flag(), "injected suspect ops: no restart_flag");
+        check(reliable->suspect_ops().count(10) == 1 && reliable->suspect_ops().count(20) == 1, "injected suspect ops: not all recorded");
+        SerializedModel s;
+        s.init(saved.data(), saved.size());
+        rel->init(s, X);
+        reliable->restart(0);
+        for (int i = 0; i < ops; i++)
+            rel->square(X, X, ModelFlags::ARG1_TRANSFORM);
+        reliable->check();
+        check(!reliable->restart_flag() && !reliable->failure_flag(), "replay with careful suspect ops: flags set");
+        for (int i = 0; i < ops; i++)
+            p.ga->square(*p.G[0], *p.G[0]);
+        Giant x;
+        rel->to_Giant(X, x);
+        check(p.canon(x) == p.dw_value(*p.G[0]), "replay with careful suspect ops: mismatch");
+
+        struct Inject { const char* what; double max_err; int bad_ops; bool careful_failed; };
+        for (const Inject& t : { Inject{ "careful op over the threshold", 0.1, 0, true }, Inject{ "normal op over the hard limit", 0.43, 1, false },
+            Inject{ "too many suspect ops", 0.38, DwtErrorRecord::MAX_BAD_OPS + 1, false } })
+        {
+            reliable->reset();
+            record.clear();
+            record.max_err = t.max_err;
+            record.bad_op_count = t.bad_ops;
+            for (int i = 0; i < std::min(t.bad_ops, DwtErrorRecord::MAX_BAD_OPS); i++)
+                record.bad_ops[i] = i;
+            record.careful_failed = t.careful_failed;
+            reliable->check();
+            check(reliable->failure_flag(), std::string(t.what) + ": no failure_flag");
+            printf("  injected %-36s %s\n", t.what, reliable->failure_flag() ? "failure_flag" : reliable->restart_flag() ? "restart_flag" : "none");
+        }
+        reliable->reset();
+    }
+
     void section_reliable()
     {
         begin("reliable");
+        reliable_protocol();
         std::vector<Num> nums = { { 2, 65537, 110, 3 }, { 101, 654, 300, 1 }, { 3, 2, 2000, -1 }, { 1625, 654, 400, -1 } };
         if (quick)
             nums.resize(2);
         int count = quick ? 600 : 2000;
         const int block = 100;
         for (const Num& num : nums)
-            for (double margin : { 0.0, -2.0, -5.0 })
+            for (double margin : { 0.0, -2.0, -5.0, -10.0 })
             {
                 g_dwtref->safety_margin = margin;
                 Pair p;
@@ -1348,7 +1413,7 @@ namespace
                         {
                             // Task would move to the next transform length.
                             failures++;
-                            status = "careful op failed";
+                            status = "failure_flag (next length)";
                             break;
                         }
                         if (reliable->restart_flag())
@@ -1358,8 +1423,13 @@ namespace
                             s.init(saved.data(), saved.size());
                             rel->init(s, X);
                             reliable->restart(saved_op);
-                            if (restarts > 1000)
-                                throw ArithmeticException("too many restarts");
+                            // Each restart must replay a whole batch of suspect ops: a length that is
+                            // too small has to end in failure_flag, not in one restart per op.
+                            if (restarts > 3*count/block)
+                            {
+                                status = "too many restarts";
+                                break;
+                            }
                             continue;
                         }
                         // Commit: serialize throws if a round-off above the hard limit slipped through.
@@ -1367,7 +1437,9 @@ namespace
                         saved_op = reliable->op();
                         start += block;
                     }
-                    if (failures == 0)
+                    if (status == "too many restarts")
+                        fail(num.str() + format(" margin %.2f: %d restarts without failure_flag", margin, restarts));
+                    else if (failures == 0)
                     {
                         for (int i = 0; i < count; i++)
                             p.ga->square(*p.G[0], *p.G[0], ModelFlags::CONST_MULBY_IF(bits[i]));

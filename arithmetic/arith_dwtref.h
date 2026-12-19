@@ -84,12 +84,16 @@ namespace arithmetic
         bool fft = false;
     };
 
-    // Device-style error record: maximum round-off and the first op over the threshold.
+    // Device-style error record: maximum round-off, the ops over the threshold (the first
+    // MAX_BAD_OPS of them, and their count) and the careful failure flag.
     struct DwtErrorRecord
     {
+        static constexpr int MAX_BAD_OPS = 8;
+
         double max_err = 0;
         double careful_max_err = 0;
-        int first_bad_op = INT_MAX;
+        int bad_op_count = 0;
+        int bad_ops[MAX_BAD_OPS] = {};
         bool careful_failed = false;
 
         void clear() { *this = DwtErrorRecord(); }
@@ -210,7 +214,10 @@ namespace arithmetic
     };
 
     // Deferred Reliable protocol (design section 6.3): ops are not synchronized one by one,
-    // check() reads the error record at every commit.
+    // check() reads the error record at every commit. A careful op over the threshold,
+    // a normal op over HARD_ROUNDOFF or more than MAX_BAD_OPS suspect ops in one commit window
+    // set failure_flag (the length is too small, Task moves to the next one); otherwise
+    // every recorded suspect op is replayed carefully after a restart.
     class ReliableDwtRefArithmetic : public DwtRefArithmetic, public Reliable
     {
     public:

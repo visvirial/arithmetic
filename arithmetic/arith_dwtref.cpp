@@ -618,8 +618,12 @@ namespace arithmetic
         else
         {
             record.max_err = std::max(record.max_err, err);
-            if (op >= 0 && err > DwtRefState::SUSPECT_ROUNDOFF && op < record.first_bad_op)
-                record.first_bad_op = op;
+            if (op >= 0 && err > DwtRefState::SUSPECT_ROUNDOFF)
+            {
+                if (record.bad_op_count < DwtErrorRecord::MAX_BAD_OPS)
+                    record.bad_ops[record.bad_op_count] = op;
+                record.bad_op_count++;
+            }
         }
 
         DwtRefNum& r = num(res);
@@ -680,11 +684,14 @@ namespace arithmetic
     void ReliableDwtRefArithmetic::check()
     {
         DwtErrorRecord& record = state().error_record();
-        if (record.careful_failed)
+        // A careful op over the threshold, a normal op over the hard limit or many suspect ops
+        // in one window mean the length is too small: restarting at it would replay one op at a time.
+        if (record.careful_failed || record.max_err > DwtRefState::HARD_ROUNDOFF || record.bad_op_count > DwtErrorRecord::MAX_BAD_OPS)
             _failure_flag = true;
-        else if (record.first_bad_op != INT_MAX)
+        else if (record.bad_op_count > 0)
         {
-            _suspect_ops.insert(record.first_bad_op);
+            for (int i = 0; i < record.bad_op_count; i++)
+                _suspect_ops.insert(record.bad_ops[i]);
             _restart_flag = true;
         }
         record.clear();
