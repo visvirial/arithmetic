@@ -1513,6 +1513,28 @@ namespace
                         }
                     }
                 }
+        // Ceil layout with b = 2, small k and large |c| (bpw below log2 k), and zero-width words: the |c| term
+        // was up to 1.8x below the measurement here. These lengths must keep the claimed 2x margin or be
+        // rejected (infinite prediction).
+        struct Point { uint64_t k, b, n; int64_t c; int L; };
+        std::vector<Point> points = { { 2, 2, 2569, -8684431, 3000 }, { 2, 2, 2569, 8684431, 3000 }, { 2, 2, 3990, 2623297, 4000 },
+            { 2, 2, 2999, 8684431, 3240 }, { 2, 2, 4319, 2852489, 4374 }, { 2, 2, 1922, -4914503, 1944 }, { 3, 2, 2569, 8684431, 2592 },
+            { 3, 65537, 25, -1625, 256 }, { 3, 65537, 25, 1625, 256 } };
+        if (!quick)
+            points.insert(points.end(), { { 2, 2, 11999, 2097151, 13122 }, { 3, 2, 11999, 2097151, 12000 }, { 3, 2, 11999, 2097151, 11664 } });
+        for (const Point& t : points)
+        {
+            double predicted = DwtLayout::predict_roundoff(t.k, t.b, t.n, t.c, t.L);
+            double measured = measure_roundoff(t.k, t.b, t.n, t.c, t.L, quick ? 20 : 100);
+            std::string name = format("%llu*%llu^%llu%+lld L=%d", (unsigned long long)t.k, (unsigned long long)t.b, (unsigned long long)t.n, (long long)t.c, t.L);
+            if (measured/predicted > worst_ratio)
+            {
+                worst_ratio = measured/predicted;
+                worst = name + format(" measured %.3f predicted %.3f", measured, predicted);
+            }
+            printf("  %-36s measured %.3f predicted %.3f\n", name.data(), measured, predicted);
+            check(2*measured <= predicted, name + format(": measured round-off %.3f, less than 2x below the prediction %.3f", measured, predicted));
+        }
         cur->notes.push_back(format("worst measured/predicted %.2f at ", worst_ratio) + worst);
     }
 

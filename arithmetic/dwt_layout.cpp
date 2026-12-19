@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 #include <climits>
+#include <limits>
 #include <map>
 #include <gmp.h>
 #include "exception.h"
@@ -366,7 +367,13 @@ namespace arithmetic
         // in gwnum's layout, and up to 3 bits more from |c| = 2^16 in the ceil layout.
         // Above |c| = 512 a second term takes over at small b-per-word, where the large products
         // of the wrapped part (scaled by c) drown the small ones. It is a least squares fit
-        // moved up by the largest residual plus 1 bit.
+        // moved up by the largest residual plus 1 bit. In the ceil layout the fit underestimated
+        // b = 2 with k = 2, 3 and |c| >= 2^21 (bpw below log2 k, often zero-width words) by up to
+        // 0.74 bits (a probe of 4032 ceil-layout lengths, k = 2..255, b = 2..654, |c| = 1625..2^29,
+        // 3000 and 12000 bits, 10 squarings each; 0.91 bits with 30), so the ceil
+        // layout with b = 2 gets a 2.5 bit offset for a 2x margin. With b = 3..6 and k = 2..5 the fit
+        // is at least 2.4 bits high, for larger b or k more (up to 11 bits for b = 654).
+        // The L term is extrapolated: above about 10^5 bits it overestimates by orders of magnitude.
         double log2b = std::log2((double)b);
         double bpw = (double)n*log2b/L;
         double log2k = std::log2((double)k);
@@ -378,11 +385,18 @@ namespace arithmetic
             log2err += log2k + log2c + std::min(std::max(log2c - 3.5, 0.0), 3.7) + 2.7;
         else
             log2err += 2*log2k + log2c + std::min(std::max(log2c - 16.0, 0.0), 3.0) - 2.0;
+        // Ceil layout with zero-width words (n < L) and |c| > 512: the |c| term is not reliable there,
+        // 3*65537^25-1625 at L = 256 (90% of the words empty) measures 1.8x above it and failed a chain.
+        // Such lengths are never selected.
+        if (std::abs(c) > 512 && gw.exponent(L - 1) > n && n < (uint64_t)L)
+            return std::numeric_limits<double>::infinity();
         if (std::abs(c) > 512)
         {
             double log2err_c = -54.84 + 1.724*log2c + 0.789*std::log2((double)L) + 1.942*bpw + 0.836*log2k + 1.483*log2b;
             if (gw.exponent(L - 1) <= n)
                 log2err_c += 3.431;
+            else if (b == 2)
+                log2err_c += 2.5;
             log2err = std::max(log2err, log2err_c);
         }
         return std::exp2(log2err);
