@@ -1841,6 +1841,38 @@ namespace
             check(!st.calibration().valid() && st.description().find("uncalibrated") != std::string::npos, "information_only ran a calibration");
             printf("  information_only: %s\n", st.description().data());
         }
+        // A rejected length does not count toward next_transform (design section 5.5), and the careful
+        // split follows the final length. The hook rejects the first predicted length.
+        {
+            Num num{ 1, 2, 9689, -1 };
+            auto length = [&](int next_transform, int64_t* split)
+            {
+                std::unique_ptr<ModelState> state(g_dwt->create_state());
+                g_dwt->next_transform = next_transform;
+                state->setup(num.k, num.b, num.n, num.c);
+                g_dwt->next_transform = 0;
+                CudaState& st = static_cast<CudaState&>(*state);
+                if (split != nullptr)
+                {
+                    int bits = 0;
+                    while (bits < 62 && (1LL << bits) <= st.layout().max_base())
+                        bits++;
+                    *split = (1LL << ((bits + 1)/2)) == st.careful_split() ? 0 : st.careful_split();
+                }
+                return st.transform_length();
+            };
+            int L0 = length(0, nullptr), L1 = length(1, nullptr), L2 = length(2, nullptr);
+            static int rejected;
+            rejected = L0;
+            CudaState::calibration_hook = [](const DwtLayout& layout, CudaCalibration& res) { if (layout.L() == rejected) res.random = 1; };
+            int64_t bad_split = 0;
+            int R0 = length(0, &bad_split), R1 = length(1, nullptr);
+            CudaState::calibration_hook = nullptr;
+            check(L0 < L1 && L1 < L2, num.str() + format(": next_transform 0, 1, 2 gave L=%d, %d, %d", L0, L1, L2));
+            check(R0 == L1 && R1 == L2, num.str() + format(": with L=%d rejected, next_transform 0, 1 gave L=%d, %d (expected %d, %d)", L0, R0, R1, L1, L2));
+            check(bad_split == 0, num.str() + format(": careful split %lld not computed for the final length", (long long)bad_split));
+            printf("  %s: lengths %d, %d, %d; with %d rejected %d, %d\n", num.str().data(), L0, L1, L2, L0, R0, R1);
+        }
         cur->notes.push_back(format("worst calibrated/predicted %.2f at ", worst_ratio) + worst);
         cur->notes.push_back(format("max extreme-input round-off %.3f at ", worst_adversarial) + worst_adv);
     }
@@ -1930,6 +1962,16 @@ namespace
                         mismatches++;
             }
             check(mismatches == 0, num.str() + format(" L=%d: %d words of Z differ from dwtref", L, mismatches));
+            // A failed allocation must not make the next launch check fail with its stale error.
+            if (&num == &nums[0])
+            {
+                void* huge = nullptr;
+                bool failed = dwt_engine_alloc(e, (size_t)1 << 46, &huge) != 0;
+                std::vector<int64_t> x(L, 1), Z(L);
+                int rc = dwt_engine_upload(e, dx, x.data(), bytes) | dwt_engine_forward(e, (int64_t*)dx, fx) | dwt_engine_pointwise(e, fx, fx, fx) |
+                    dwt_engine_inverse_round(e, fx, (int64_t*)dz, 0) | dwt_engine_download(e, Z.data(), dz, bytes) | dwt_engine_clear_errors(e);
+                check(failed && rc == 0, num.str() + ": launch after a failed allocation: " + (failed ? dwt_engine_last_error() : "allocation of 64 TB succeeded"));
+            }
             printf("  %-32s L=%-7d %d trials compared, %d with round-off above 0.4 not compared, dwtref round-off %.3f, %d mismatches\n", num.str().data(), L, compared, ambiguous, max_err, mismatches);
             fflush(stdout);
         }
