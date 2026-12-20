@@ -360,12 +360,22 @@ namespace
 struct DwtEngine
 {
     int device = 0;
+    int L = 0;
+    int negacyclic = 0;
     Tables t;
     cudaStream_t stream = nullptr;
     DwtFFT* fft = nullptr;
     size_t fft_bytes = 0;
-    const void* weight0 = nullptr;
-    const void* weight1 = nullptr;
+    // Tables, allocated once for L and reloaded by dwt_engine_reset().
+    int* seg_start = nullptr;
+    void* weight0 = nullptr;
+    void* weight1 = nullptr;
+    double2* twist = nullptr;
+    double* scale = nullptr;
+    int64_t* base = nullptr;
+    int64_t* rep_one = nullptr;
+    std::vector<void*> tables;
+    // Number buffers from dwt_engine_alloc().
     std::unordered_set<void*> allocations;
 };
 
@@ -402,13 +412,19 @@ extern "C" int dwt_engine_device_info(int device, char* buf, size_t size)
 namespace
 {
     template<class T>
-    int upload_table(DwtEngine* e, const T* src, size_t count, const T** res)
+    int alloc_table(DwtEngine* e, size_t count, T** res)
     {
         void* p = nullptr;
-        if (dwt_engine_alloc(e, count*sizeof(T), &p) != 0)
-            return 1;
-        CUDA_CHECK("cudaMemcpy", cudaMemcpy(p, src, count*sizeof(T), cudaMemcpyHostToDevice));
-        *res = (const T*)p;
+        CUDA_CHECK("cudaMalloc", cudaMalloc(&p, count*sizeof(T)));
+        e->tables.push_back(p);
+        *res = (T*)p;
+        return 0;
+    }
+
+    template<class T>
+    int upload_table(T* dst, const T* src, size_t count)
+    {
+        CUDA_CHECK("cudaMemcpy", cudaMemcpy(dst, src, count*sizeof(T), cudaMemcpyHostToDevice));
         return 0;
     }
 
@@ -435,58 +451,83 @@ namespace
         return starts;
     }
 
+    // Stream, FFT plan and table buffers for (device, L, transform type).
     int create(const DwtEngineParams* p, DwtEngine* e)
     {
         CUDA_CHECK("cudaSetDevice", cudaSetDevice(p->device));
         CUDA_CHECK("cudaStreamCreate", cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking));
         int L = p->L;
+        e->L = L;
+        e->negacyclic = p->negacyclic != 0;
+        int H = e->negacyclic ? L/2 : L/2 + 1;
+        e->fft_bytes = (size_t)H*sizeof(double2);
+        int max_segments = L/SEGMENT + 1;
         Tables& t = e->t;
-        t.L = L;
-        t.negacyclic = p->negacyclic != 0;
-        t.H = t.negacyclic ? L/2 : L/2 + 1;
-        std::vector<int> starts = segment_starts(p->base, L);
-        t.segments = (int)starts.size() - 1;
-        if (upload_table(e, starts.data(), starts.size(), &t.seg_start) != 0)
+        if (alloc_table(e, max_segments + 1, &e->seg_start) != 0 || alloc_table(e, max_segments, &t.cout) != 0 || alloc_table(e, 1, &t.rec) != 0)
             return 1;
-        t.c = p->c;
-        t.top_unit = p->top_unit;
-        t.suspect = p->suspect_roundoff;
-        e->fft_bytes = (size_t)t.H*sizeof(double2);
-        const double2* w;
-        const double* wr;
-        if (t.negacyclic)
+        double2* w;
+        double* wr;
+        if (e->negacyclic)
         {
-            if (upload_table(e, (const double2*)p->weight0, t.H, &w) != 0)
+            if (alloc_table(e, H, &w) != 0)
                 return 1;
             e->weight0 = w;
-            if (upload_table(e, (const double2*)p->weight1, t.H, &w) != 0)
+            if (alloc_table(e, H, &w) != 0)
                 return 1;
             e->weight1 = w;
-            if (upload_table(e, (const double2*)p->twist, t.H, &t.twist) != 0)
+            if (alloc_table(e, H, &e->twist) != 0)
                 return 1;
         }
         else
         {
-            if (upload_table(e, p->weight0, L, &wr) != 0)
+            if (alloc_table(e, L, &wr) != 0)
                 return 1;
             e->weight0 = wr;
         }
-        if (upload_table(e, p->out_scale, L, &t.scale) != 0)
+        if (alloc_table(e, L, &e->scale) != 0 || alloc_table(e, L, &e->base) != 0 || alloc_table(e, L, &e->rep_one) != 0)
             return 1;
-        if (upload_table(e, p->base, L, &t.base) != 0)
+        if (dwt_fft_create(e->negacyclic ? L/2 : L, !e->negacyclic, e->stream, &e->fft) != 0)
             return 1;
-        if (p->rep_one != nullptr && upload_table(e, p->rep_one, L, &t.rep_one) != 0)
+        return 0;
+    }
+
+    // Loads the tables of a number. The stream must be idle.
+    int load_tables(const DwtEngineParams* p, DwtEngine* e)
+    {
+        int L = e->L;
+        Tables& t = e->t;
+        t.L = L;
+        t.negacyclic = e->negacyclic;
+        t.H = t.negacyclic ? L/2 : L/2 + 1;
+        std::vector<int> starts = segment_starts(p->base, L);
+        t.segments = (int)starts.size() - 1;
+        if (upload_table(e->seg_start, starts.data(), starts.size()) != 0)
             return 1;
-        void* q;
-        if (dwt_engine_alloc(e, t.segments*sizeof(int64_t), &q) != 0)
+        t.seg_start = e->seg_start;
+        t.c = p->c;
+        t.top_unit = p->top_unit;
+        t.suspect = p->suspect_roundoff;
+        if (t.negacyclic)
+        {
+            if (upload_table((double2*)e->weight0, (const double2*)p->weight0, t.H) != 0 || upload_table((double2*)e->weight1, (const double2*)p->weight1, t.H) != 0 ||
+                upload_table(e->twist, (const double2*)p->twist, t.H) != 0)
+                return 1;
+            t.twist = e->twist;
+        }
+        else if (upload_table((double*)e->weight0, p->weight0, L) != 0)
             return 1;
-        t.cout = (int64_t*)q;
-        if (dwt_engine_alloc(e, sizeof(DeviceRecord), &q) != 0)
+        if (upload_table(e->scale, p->out_scale, L) != 0 || upload_table(e->base, p->base, L) != 0)
             return 1;
-        t.rec = (DeviceRecord*)q;
+        t.scale = e->scale;
+        t.base = e->base;
+        t.rep_one = nullptr;
+        if (p->rep_one != nullptr)
+        {
+            if (upload_table(e->rep_one, p->rep_one, L) != 0)
+                return 1;
+            t.rep_one = e->rep_one;
+        }
         CUDA_CHECK("cudaMemset", cudaMemset(t.rec, 0, sizeof(DeviceRecord)));
-        if (dwt_fft_create(t.negacyclic ? L/2 : L, !t.negacyclic, e->stream, &e->fft) != 0)
-            return 1;
         return 0;
     }
 }
@@ -496,7 +537,7 @@ extern "C" int dwt_engine_create(const DwtEngineParams* params, DwtEngine** res)
     DwtEngine* e = new DwtEngine();
     memset(&e->t, 0, sizeof(e->t));
     e->device = params->device;
-    if (create(params, e) != 0)
+    if (create(params, e) != 0 || load_tables(params, e) != 0)
     {
         std::string error = g_error;
         dwt_engine_destroy(e);
@@ -504,6 +545,32 @@ extern "C" int dwt_engine_create(const DwtEngineParams* params, DwtEngine** res)
         return 1;
     }
     *res = e;
+    return 0;
+}
+
+extern "C" int dwt_engine_compatible(DwtEngine* e, const DwtEngineParams* params)
+{
+    return e->device == params->device && e->L == params->L && e->negacyclic == (params->negacyclic != 0);
+}
+
+extern "C" int dwt_engine_reset(DwtEngine* e, const DwtEngineParams* params)
+{
+    if (!dwt_engine_compatible(e, params))
+    {
+        g_error = "dwt_engine_reset: incompatible parameters";
+        return 1;
+    }
+    if (dwt_engine_free_buffers(e) != 0)
+        return 1;
+    return load_tables(params, e);
+}
+
+extern "C" int dwt_engine_free_buffers(DwtEngine* e)
+{
+    CUDA_CHECK("cudaStreamSynchronize", cudaStreamSynchronize(e->stream));
+    for (void* p : e->allocations)
+        cudaFree(p);
+    e->allocations.clear();
     return 0;
 }
 
@@ -515,6 +582,8 @@ extern "C" void dwt_engine_destroy(DwtEngine* e)
         cudaStreamSynchronize(e->stream);
     dwt_fft_destroy(e->fft);
     for (void* p : e->allocations)
+        cudaFree(p);
+    for (void* p : e->tables)
         cudaFree(p);
     if (e->stream != nullptr)
         cudaStreamDestroy(e->stream);
@@ -667,6 +736,21 @@ extern "C" int dwt_engine_read_errors(DwtEngine* e, DwtEngineErrors* res)
     for (int i = 0; i < DWT_ENGINE_MAX_BAD_OPS && i < r.bad_op_count; i++)
         res->bad_ops[i] = r.bad_ops[i];
     res->careful_failed = r.careful_failed;
+    return 0;
+}
+
+extern "C" int dwt_engine_write_errors(DwtEngine* e, const DwtEngineErrors* rec)
+{
+    DeviceRecord r;
+    memset(&r, 0, sizeof(r));
+    memcpy(&r.max_err, &rec->max_err, sizeof(double));
+    memcpy(&r.careful_max_err, &rec->careful_max_err, sizeof(double));
+    r.bad_op_count = rec->bad_op_count;
+    for (int i = 0; i < DWT_ENGINE_MAX_BAD_OPS; i++)
+        r.bad_ops[i] = rec->bad_ops[i];
+    r.careful_failed = rec->careful_failed;
+    CUDA_CHECK("error record", cudaMemcpyAsync(e->t.rec, &r, sizeof(r), cudaMemcpyHostToDevice, e->stream));
+    CUDA_CHECK("error record", cudaStreamSynchronize(e->stream));
     return 0;
 }
 

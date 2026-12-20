@@ -11,8 +11,10 @@
 // run asynchronously. Only dwt_engine_download(), dwt_engine_read_errors() and dwt_engine_sync()
 // wait for the device.
 //
-// Digits are int64 vectors of L words, FFT buffers hold dwt_engine_fft_bytes() bytes. All device
-// buffers come from dwt_engine_alloc() and are freed by dwt_engine_destroy().
+// Digits are int64 vectors of L words, FFT buffers hold dwt_engine_fft_bytes() bytes. Number
+// buffers come from dwt_engine_alloc() and are freed by dwt_engine_free_buffers(),
+// dwt_engine_reset() or dwt_engine_destroy(). The stream, the FFT plan and the table buffers live
+// as long as the engine, so another number of the same length reuses them (dwt_engine_reset()).
 // See docs/arithmetic-dwt.md for the math.
 
 #ifdef __cplusplus
@@ -55,6 +57,12 @@ int dwt_engine_device_info(int device, char* buf, size_t size);
 
 int dwt_engine_create(const DwtEngineParams* params, DwtEngine** res);
 void dwt_engine_destroy(DwtEngine* e);
+// Nonzero if dwt_engine_reset(e, params) can be used: same device, L and transform type.
+int dwt_engine_compatible(DwtEngine* e, const DwtEngineParams* params);
+// Frees every number buffer and loads the tables of params. The error record is cleared.
+int dwt_engine_reset(DwtEngine* e, const DwtEngineParams* params);
+// Frees every number buffer (waits for the device).
+int dwt_engine_free_buffers(DwtEngine* e);
 
 size_t dwt_engine_fft_bytes(DwtEngine* e);
 int dwt_engine_alloc(DwtEngine* e, size_t bytes, void** res);
@@ -85,6 +93,8 @@ int dwt_engine_combine(DwtEngine* e, int64_t* res, int64_t ca, const int64_t* a,
 
 int dwt_engine_read_errors(DwtEngine* e, DwtEngineErrors* res);
 int dwt_engine_clear_errors(DwtEngine* e);
+// Overwrites the error record. Used by tests to inject errors.
+int dwt_engine_write_errors(DwtEngine* e, const DwtEngineErrors* rec);
 int dwt_engine_sync(DwtEngine* e);
 
 // FFT adapter, implemented by cuda/fft_cufft.cu, used by cuda/dwt_kernels.cu only.

@@ -33,6 +33,7 @@ namespace arithmetic
     CudaState::~CudaState()
     {
         done();
+        destroy_engine();
     }
 
     ModelArithmetic* CudaState::create_arithmetic()
@@ -55,8 +56,9 @@ namespace arithmetic
         if (arithmetic()->force_mod_type != ModType::Default)
             throw ArithmeticException("cuda: forced mod type not supported.");
         _N.reset();
-        destroy_engine();
+        free_numbers();
         _layout.done();
+        _engine_loaded = false;
 
         int L = DwtLayout::select_length(k, b, n, c, arithmetic()->next_transform, arithmetic()->safety_margin);
         _layout.init(k, b, n, c, L);
@@ -82,7 +84,7 @@ namespace arithmetic
         {
             try
             {
-                create_engine();
+                load_engine();
             }
             catch (const ArithmeticException&)
             {
@@ -111,15 +113,18 @@ namespace arithmetic
 
     void CudaState::done()
     {
+        // Frees the numbers only: the engine (stream, FFT plan, tables) is reused by the next setup()
+        // of the same length.
         ModelState::done();
-        destroy_engine();
+        free_numbers();
         _layout.done();
+        _engine_loaded = false;
         _description.clear();
         _transform_length = 0;
         _careful_count = 0;
     }
 
-    void CudaState::create_engine()
+    void CudaState::load_engine()
     {
         int device = arithmetic()->device_id;
         char info[256];
@@ -181,7 +186,35 @@ namespace arithmetic
         params.base = base.data();
         params.rep_one = std::abs(_layout.c()) != 1 ? one.data() : nullptr;
         params.top_unit = std::abs(_layout.c()) == 1 ? one[L - 1] : 0;
-        check(dwt_engine_create(&params, &_engine));
+
+        // Buffers of earlier numbers are freed either way.
+        _generation++;
+        _free_digits.clear();
+        _free_fft.clear();
+        for (auto& p : _scratch_fft)
+            p = nullptr;
+        _scratch_digits = nullptr;
+        _engine_loaded = false;
+        if (_engine != nullptr && dwt_engine_compatible(_engine, &params))
+            check(dwt_engine_reset(_engine, &params));
+        else
+        {
+            destroy_engine();
+            check(dwt_engine_create(&params, &_engine));
+        }
+        _engine_loaded = true;
+    }
+
+    void CudaState::free_numbers()
+    {
+        if (_engine != nullptr)
+            dwt_engine_free_buffers(_engine);
+        _generation++;
+        _free_digits.clear();
+        _free_fft.clear();
+        for (auto& p : _scratch_fft)
+            p = nullptr;
+        _scratch_digits = nullptr;
     }
 
     void CudaState::destroy_engine()
@@ -190,22 +223,22 @@ namespace arithmetic
         if (_engine != nullptr)
             dwt_engine_destroy(_engine);
         _engine = nullptr;
+        _engine_loaded = false;
         _generation++;
         _free_digits.clear();
         _free_fft.clear();
         for (auto& p : _scratch_fft)
             p = nullptr;
         _scratch_digits = nullptr;
-        _device_info.clear();
     }
 
     DwtEngine* CudaState::engine()
     {
-        if (_engine == nullptr)
+        if (!_engine_loaded)
         {
             if (!_layout.is_valid())
                 throw ArithmeticException("cuda: not set up.");
-            create_engine();
+            load_engine();
         }
         return _engine;
     }

@@ -75,7 +75,7 @@ namespace arithmetic
         virtual void set_next_ops_carefully(int count) override { _careful_count = count; }
 
         DwtLayout& layout() { return _layout; }
-        // The device engine, created on first use if setup() did not create it (information only).
+        // The device engine, loaded on first use if setup() did not load it (information only).
         DwtEngine* engine();
         // Reads the device error record (synchronizes).
         void read_errors(DwtEngineErrors& res);
@@ -84,8 +84,11 @@ namespace arithmetic
         void check_errors();
 
     protected:
-        void create_engine();
+        // Creates the engine, or reuses it if the length is the same, and loads the tables of the layout.
+        void load_engine();
         void destroy_engine();
+        // Frees the buffers of the numbers, keeps the engine.
+        void free_numbers();
         int64_t* alloc_digits();
         void* alloc_fft();
         void* scratch_fft(int i);
@@ -94,6 +97,7 @@ namespace arithmetic
     protected:
         DwtLayout _layout;
         DwtEngine* _engine = nullptr;
+        bool _engine_loaded = false; // the engine holds the tables of _layout
         std::string _device_info;
         uint64_t _generation = 1;
         double _predicted_roundoff = 0;
