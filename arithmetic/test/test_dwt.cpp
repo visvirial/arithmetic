@@ -1,8 +1,10 @@
-// Differential test of the "dwtref" CPU reference DWT arithmetic (arith_dwtref.cpp, dwt_layout.cpp)
-// against the GMP arithmetic, plus checkpoint cross-loading with gwnum.
+// Differential test of the DWT arithmetics against the GMP arithmetic, plus checkpoint cross-loading
+// with gwnum: the "dwtref" CPU reference (arith_dwtref.cpp, dwt_layout.cpp) and, when compiled with
+// -DARITH_CUDA, the "cuda" arithmetic (arith_cuda.cpp, cuda/*.cu).
 // Every result is compared exactly, modulo N, through to_Giant().
 //
-// Build: make dwt-test (src/linux64/Makefile), run: ./test_dwt [quick] [seed=N] [only=<section>] [v]
+// Build: make dwt-test -> test_dwt (dwtref), make cuda-test -> test_cuda (cuda, dwtref as a reference).
+// Run: ./test_dwt [quick] [seed=N] [only=<section>] [arith=dwtref|cuda] [b=2,3,...] [v]
 // The exit code is nonzero if any check fails. See docs/arithmetic-dwt.md.
 
 #include <stdio.h>
@@ -23,6 +25,9 @@
 #include "arithmetic.h"
 #include "arith_dwtref.h"
 #include "dwt_layout.h"
+#ifdef ARITH_CUDA
+#include "arith_cuda.h"
+#endif
 
 using namespace arithmetic;
 
@@ -35,7 +40,11 @@ namespace
     bool verbose = false;
     bool quick = false;
     bool dump = false;
+    std::vector<uint64_t> grid_bs; // b= option: rows of the grid to run, all if empty
+    Arithmetic* g_dwt = nullptr;   // the arithmetic under test
     Arithmetic* g_dwtref = nullptr;
+    bool g_cuda = false;            // g_dwt is "cuda"
+    std::string g_name = "dwtref";  // name of g_dwt
     Arithmetic* g_gmp = nullptr;
     Arithmetic* g_gwnum = nullptr;
 
@@ -146,6 +155,84 @@ namespace
         std::vector<int64_t>& digits(NumModel& a) { DwtRefNum& x = num(a); x.fft = false; return x.d; }
     };
 
+#ifdef ARITH_CUDA
+    // Test helper that sets the digits of a cuda number.
+    class CudaPeek : public CudaArithmetic
+    {
+    public:
+        CudaPeek(CudaState* state) : CudaArithmetic(state) { }
+        void set_digits(const std::vector<int64_t>& d, NumModel& a) { upload(d, a); }
+    };
+#endif
+
+    // Access to the state of the arithmetic under test.
+
+    DwtLayout& state_layout(ModelState& s)
+    {
+#ifdef ARITH_CUDA
+        if (g_cuda)
+            return static_cast<CudaState&>(s).layout();
+#endif
+        return static_cast<DwtRefState&>(s).layout();
+    }
+
+    // The error record in dwtref's form (synchronizes the device).
+    DwtErrorRecord read_record(ModelState& s)
+    {
+#ifdef ARITH_CUDA
+        if (g_cuda)
+        {
+            DwtEngineErrors e;
+            static_cast<CudaState&>(s).read_errors(e);
+            DwtErrorRecord res;
+            res.max_err = e.max_err;
+            res.careful_max_err = e.careful_max_err;
+            res.bad_op_count = e.bad_op_count;
+            for (int i = 0; i < DwtErrorRecord::MAX_BAD_OPS; i++)
+                res.bad_ops[i] = e.bad_ops[i];
+            res.careful_failed = e.careful_failed != 0;
+            return res;
+        }
+#endif
+        return static_cast<DwtRefState&>(s).error_record();
+    }
+
+    void write_record(ModelState& s, const DwtErrorRecord& r)
+    {
+#ifdef ARITH_CUDA
+        if (g_cuda)
+        {
+            DwtEngineErrors e;
+            memset(&e, 0, sizeof(e));
+            e.max_err = r.max_err;
+            e.careful_max_err = r.careful_max_err;
+            e.bad_op_count = r.bad_op_count;
+            for (int i = 0; i < DwtErrorRecord::MAX_BAD_OPS; i++)
+                e.bad_ops[i] = r.bad_ops[i];
+            e.careful_failed = r.careful_failed ? 1 : 0;
+            if (dwt_engine_write_errors(static_cast<CudaState&>(s).engine(), &e) != 0)
+                throw ArithmeticException(dwt_engine_last_error());
+            return;
+        }
+#endif
+        static_cast<DwtRefState&>(s).error_record() = r;
+    }
+
+    // Sets the raw digits of a number of the arithmetic under test.
+    void set_digits(ModelState& s, const std::vector<int64_t>& d, NumModel& a)
+    {
+#ifdef ARITH_CUDA
+        if (g_cuda)
+        {
+            CudaPeek peek(&static_cast<CudaState&>(s));
+            peek.set_digits(d, a);
+            return;
+        }
+#endif
+        DwtRefPeek peek(&static_cast<DwtRefState&>(s));
+        peek.digits(a) = d;
+    }
+
     // dwtref and GMP set up for the same number, with mirrored registers.
     class Pair
     {
@@ -170,16 +257,15 @@ namespace
             gs.reset();
         }
 
-        DwtRefState& dw() { return *static_cast<DwtRefState*>(ds.get()); }
-        DwtLayout& layout() { return dw().layout(); }
+        DwtLayout& layout() { return state_layout(*ds); }
 
-        // Returns false with error set if dwtref rejects the number.
+        // Returns false with error set if the arithmetic under test rejects the number.
         bool setup(const Num& a, int next_transform = 0)
         {
             num = a;
-            ds.reset(g_dwtref->create_state());
+            ds.reset(g_dwt->create_state());
             gs.reset(g_gmp->create_state());
-            g_dwtref->next_transform = next_transform;
+            g_dwt->next_transform = next_transform;
             try
             {
                 if (a.factor > 1)
@@ -193,11 +279,11 @@ namespace
             }
             catch (const ArithmeticException& e)
             {
-                g_dwtref->next_transform = 0;
+                g_dwt->next_transform = 0;
                 error = e.what();
                 return false;
             }
-            g_dwtref->next_transform = 0;
+            g_dwt->next_transform = 0;
             if (a.factor > 1)
             {
                 Giant f;
@@ -257,11 +343,11 @@ namespace
             int r = (int)(rng()%4);
             if (r == 0)
             {
-                int32_t m = (int32_t)random_range(-g_dwtref->max_const_mulby, g_dwtref->max_const_mulby);
+                int32_t m = (int32_t)random_range(-g_dwt->max_const_mulby, g_dwt->max_const_mulby);
                 if (m == 0)
                     m = 1;
                 if (rng()%3 == 0)
-                    m = (rng() & 1) ? 3 : g_dwtref->max_const_mulby;
+                    m = (rng() & 1) ? 3 : g_dwt->max_const_mulby;
                 ds->set_const_mulby(m);
                 gs->set_const_mulby(m);
             }
@@ -394,7 +480,7 @@ namespace
             case 8:
             {
                 name = "mul(int32)";
-                int32_t v = (int32_t)random_range(-g_dwtref->max_int_mul(), g_dwtref->max_int_mul());
+                int32_t v = (int32_t)random_range(-g_dwt->max_int_mul(), g_dwt->max_int_mul());
                 da.mul(*D[a], v, *D[r]);
                 ga.mul(*G[a], v, *G[r]);
                 break;
@@ -687,7 +773,6 @@ namespace
     {
         DwtLayout& layout = p.layout();
         int L = layout.L();
-        DwtRefPeek peek(&p.dw());
         double max_err = 0;
         for (int pattern = 0; pattern < 6; pattern++)
         {
@@ -696,12 +781,13 @@ namespace
             NumModel& X = *p.D[2];
             if (pattern < 3)
             {
-                std::vector<int64_t>& d = peek.digits(X);
+                std::vector<int64_t> d(L);
                 for (int j = 0; j < L; j++)
                 {
                     int64_t half = layout.base(j)/2;
                     d[j] = pattern == 0 ? -half : pattern == 1 ? (j%2 ? half - 1 : -half) : (rng()%2 ? half - 1 : -half);
                 }
+                set_digits(*p.ds, d, X);
                 layout.digits_to_residue(d.data(), x);
             }
             else if (pattern == 3)
@@ -723,8 +809,7 @@ namespace
             p.ga->init(x, *p.G[2]);
             for (int careful = 0; careful < 2; careful++)
             {
-                DwtErrorRecord& record = p.dw().error_record();
-                record.clear();
+                write_record(*p.ds, DwtErrorRecord());
                 if (careful)
                 {
                     p.da->carefully()->square(X, *p.D[3], 0);
@@ -735,6 +820,7 @@ namespace
                     p.da->square(X, *p.D[3], 0);
                     p.ga->square(*p.G[2], *p.G[3], 0);
                 }
+                DwtErrorRecord record = read_record(*p.ds);
                 double err = careful ? record.careful_max_err : record.max_err;
                 max_err = std::max(max_err, err);
                 try
@@ -823,6 +909,8 @@ namespace
             cs = { 1, -1, -7 };
             bits = { 48, 1000 };
         }
+        if (!grid_bs.empty())
+            bs = grid_bs;
         int ops = quick ? 80 : 300;
         int chain = quick ? 120 : 500;
 
@@ -833,7 +921,7 @@ namespace
         for (double t : bits)
             printf(" %.0f", t);
         printf(" } bits.\n");
-        printf("ok = all passed, FAIL = mismatch, nolen = dwtref rejected every number (limits), part = some rejected.\n");
+        printf("ok = all passed, FAIL = mismatch, nolen = %s rejected every number (limits), part = some rejected.\n", g_name.data());
         printf("%-8s", "b \\ k");
         for (uint64_t k : ks)
             printf(" %10llu", (unsigned long long)k);
@@ -1240,7 +1328,7 @@ namespace
                                     pass();
                                 else
                                 {
-                                    fail(num.str() + ": gwnum -> dwtref mismatch");
+                                    fail(num.str() + ": gwnum -> " + g_name + " mismatch");
                                     gw_to_dw = "FAIL";
                                 }
                             }
@@ -1253,7 +1341,7 @@ namespace
                                 }
                                 else
                                 {
-                                    fail(num.str() + ": gwnum -> dwtref threw " + e.what());
+                                    fail(num.str() + ": gwnum -> " + g_name + " threw " + e.what());
                                     gw_to_dw = "FAIL";
                                 }
                             }
@@ -1270,14 +1358,14 @@ namespace
                                     pass();
                                 else
                                 {
-                                    fail(num.str() + ": dwtref -> gwnum mismatch");
+                                    fail(num.str() + ": " + g_name + " -> gwnum mismatch");
                                     dw_to_gw = "FAIL";
                                 }
                             }
                             catch (const ArithmeticException& e)
                             {
                                 // gwnum can't load a longer transform or IBDWT data into a generic modulus state
-                                // (documented), not a dwtref failure.
+                                // (documented), not a failure of the arithmetic under test.
                                 if (p.ds->transform_length() > gs->transform_length() || (flags & 2) != 0)
                                 {
                                     dw_to_gw = std::string("refused: ") + e.what();
@@ -1285,7 +1373,7 @@ namespace
                                 }
                                 else
                                 {
-                                    fail(num.str() + ": dwtref -> gwnum threw " + e.what());
+                                    fail(num.str() + ": " + g_name + " -> gwnum threw " + e.what());
                                     dw_to_gw = "FAIL";
                                 }
                             }
@@ -1310,7 +1398,7 @@ namespace
         }
         std::unique_ptr<ModelArithmetic> rel(p.ds->create_reliable_arithmetic());
         Reliable* reliable = dynamic_cast<Reliable*>(rel.get());
-        DwtErrorRecord& record = p.dw().error_record();
+        DwtErrorRecord record;
         Giant x0 = random_giant(p.N.bitlen() - 1);
         NumModel X(rel.get());
         rel->init(x0, X);
@@ -1327,6 +1415,7 @@ namespace
         record.bad_op_count = 2;
         record.bad_ops[0] = 10;
         record.bad_ops[1] = 20;
+        write_record(*p.ds, record);
         reliable->check();
         check(reliable->restart_flag() && !reliable->failure_flag(), "injected suspect ops: no restart_flag");
         check(reliable->suspect_ops().count(10) == 1 && reliable->suspect_ops().count(20) == 1, "injected suspect ops: not all recorded");
@@ -1355,6 +1444,7 @@ namespace
             for (int i = 0; i < std::min(t.bad_ops, DwtErrorRecord::MAX_BAD_OPS); i++)
                 record.bad_ops[i] = i;
             record.careful_failed = t.careful_failed;
+            write_record(*p.ds, record);
             reliable->check();
             check(reliable->failure_flag(), std::string(t.what) + ": no failure_flag");
             printf("  injected %-36s %s\n", t.what, reliable->failure_flag() ? "failure_flag" : reliable->restart_flag() ? "restart_flag" : "none");
@@ -1374,10 +1464,10 @@ namespace
         for (const Num& num : nums)
             for (double margin : { 0.0, -2.0, -5.0, -10.0 })
             {
-                g_dwtref->safety_margin = margin;
+                g_dwt->safety_margin = margin;
                 Pair p;
                 bool ok = p.setup(num);
-                g_dwtref->safety_margin = 0;
+                g_dwt->safety_margin = 0;
                 if (!ok)
                 {
                     skip(num.str() + format(" margin %.2f: ", margin) + p.error);
@@ -1407,7 +1497,8 @@ namespace
                     {
                         for (int i = start; i < start + block && i < count; i++)
                             rel->square(X, X, ModelFlags::ARG1_TRANSFORM | ModelFlags::CONST_MULBY_IF(bits[i]));
-                        max_seen = std::max(max_seen, std::max(p.dw().error_record().max_err, p.dw().error_record().careful_max_err));
+                        DwtErrorRecord record = read_record(*p.ds);
+                        max_seen = std::max(max_seen, std::max(record.max_err, record.careful_max_err));
                         reliable->check();
                         if (reliable->failure_flag())
                         {
@@ -1610,6 +1701,273 @@ namespace
         cur->notes.push_back(format("worst measured/predicted %.2f at ", worst_ratio) + worst);
     }
 
+#ifdef ARITH_CUDA
+    // Device calibration (design section 5): the measured round-off of random squarings must stay below
+    // the prediction at the selected length and at shorter lengths (negative safety margins), and a second
+    // setup must reuse the cached result.
+    void section_calibration()
+    {
+        begin("calibration");
+        std::vector<uint64_t> bs = { 2, 3, 10, 654, 65537 };
+        std::vector<uint64_t> ks = { 1, 3, 101, 251, 1048573 };
+        std::vector<int64_t> cs = { 1, -1, 3, -7, 1625, -1625 };
+        std::vector<double> bits = { 3000, 30000 };
+        std::vector<double> margins = { 0, -0.1, -0.2 };
+        // CRUS and other large sizes, margin 0 only.
+        std::vector<Num> large = { { 101, 654, 330948, 1 }, { 29, 654, 331871, 1 }, { 144, 654, 331885, 1 }, { 3, 2, 1000000, 1 }, { 1, 2, 1000003, -1 },
+            { 2, 5, 400000, -1 }, { 7, 12, 300000, -1 } };
+        if (quick)
+        {
+            bs = { 2, 654, 65537 };
+            ks = { 1, 101 };
+            cs = { 1, -1, 1625 };
+            bits = { 3000, 30000 };
+            margins = { 0, -0.15 };
+            large.resize(1);
+        }
+        double worst_ratio = 0, worst_adversarial = 0;
+        std::string worst, worst_adv;
+        printf("  %-34s %6s %7s %7s %7s %7s %7s\n", "number", "margin", "L", "predict", "random", "extreme", "coher.");
+        std::vector<std::pair<Num, std::vector<double>>> cases;
+        for (uint64_t b : bs)
+            for (uint64_t k : ks)
+                for (int64_t c : cs)
+                {
+                    uint64_t g = k, h = (uint64_t)std::abs(c);
+                    while (h != 0)
+                    {
+                        uint64_t t = g%h;
+                        g = h;
+                        h = t;
+                    }
+                    if (g != 1)
+                        continue;
+                    for (double t : bits)
+                        cases.push_back({ Num{ k, b, (uint64_t)std::ceil((t - std::log2((double)k))/std::log2((double)b)), c }, margins });
+                }
+        for (const Num& num : large)
+            cases.push_back({ num, { 0 } });
+        for (auto& entry : cases)
+        {
+            const Num& num = entry.first;
+            uint64_t k = num.k, b = num.b, n = num.n;
+            int64_t c = num.c;
+            int prevL = 0;
+            for (double margin : entry.second)
+            {
+                std::unique_ptr<ModelState> state(g_dwt->create_state());
+                g_dwt->safety_margin = margin;
+                try
+                {
+                    state->setup(k, b, n, c);
+                }
+                catch (const ArithmeticException& e)
+                {
+                    g_dwt->safety_margin = 0;
+                    skip(num.str() + format(" margin %.2f: ", margin) + e.what());
+                    continue;
+                }
+                g_dwt->safety_margin = 0;
+                CudaState& st = static_cast<CudaState&>(*state);
+                int L = st.transform_length();
+                if (L == prevL)
+                    continue;
+                prevL = L;
+                CudaCalibration cal = st.calibration();
+                double predicted = DwtLayout::predict_roundoff(k, b, n, c, L);
+                // The calibration confirms the predictor unless it moved to a longer length.
+                if (L != DwtLayout::select_length(k, b, n, c, 0, margin))
+                    cur->notes.push_back(num.str() + format(" margin %.2f: calibration rejected the predicted length, L=%d", margin, L));
+                std::string name = num.str() + format(" L=%d", L);
+                printf("  %-34s %6.2f %7d %7.3f %7.3f %7.3f %7.3f%s\n", num.str().data(), margin, L, predicted, cal.random, cal.extreme, cal.coherent, cal.cached ? " cached" : "");
+                fflush(stdout);
+                if (!cal.valid())
+                {
+                    fail(name + ": no calibration");
+                    continue;
+                }
+                check(cal.accepted(DwtLayout::MAX_ROUNDOFF - margin), name + ": selected length not accepted by its calibration");
+                check(cal.random <= predicted, name + format(": calibrated round-off %.3f above the prediction %.3f", cal.random, predicted));
+                if (cal.random/predicted > worst_ratio)
+                {
+                    worst_ratio = cal.random/predicted;
+                    worst = name + format(" random %.3f predicted %.3f", cal.random, predicted);
+                }
+                if (cal.extreme > worst_adversarial)
+                {
+                    worst_adversarial = cal.extreme;
+                    worst_adv = name + format(" extreme %.3f predicted %.3f", cal.extreme, predicted);
+                }
+                // The same number again: cached, same length.
+                std::unique_ptr<ModelState> again(g_dwt->create_state());
+                g_dwt->safety_margin = margin;
+                again->setup(k, b, n, c);
+                g_dwt->safety_margin = 0;
+                CudaState& st2 = static_cast<CudaState&>(*again);
+                check(st2.transform_length() == L && st2.calibration().cached && st2.calibration().random == cal.random, name + ": calibration not reused");
+            }
+        }
+        // information_only: the predictor only, no calibration.
+        {
+            std::unique_ptr<ModelState> state(g_dwt->create_state());
+            g_dwt->information_only = true;
+            state->setup(101, 654, 5000, 1);
+            g_dwt->information_only = false;
+            CudaState& st = static_cast<CudaState&>(*state);
+            check(!st.calibration().valid() && st.description().find("uncalibrated") != std::string::npos, "information_only ran a calibration");
+            printf("  information_only: %s\n", st.description().data());
+        }
+        cur->notes.push_back(format("worst calibrated/predicted %.2f at ", worst_ratio) + worst);
+        cur->notes.push_back(format("max extreme-input round-off %.3f at ", worst_adversarial) + worst_adv);
+    }
+
+    // Engine cross-check (design section 10.2): the rounded products Z of the cuda engine equal those of
+    // the dwtref engine word for word, for squares and products of random and edge digits.
+    void section_engine()
+    {
+        begin("engine");
+        if (g_dwtref == nullptr)
+        {
+            skip("dwtref is not available");
+            return;
+        }
+        std::vector<Num> nums = {
+            { 3, 2, 2000, 1 }, { 1, 2, 4423, -1 }, { 101, 654, 1000, 1 }, { 7, 654, 3001, -1 }, { 2, 65537, 300, 3 },
+            { 5, 10, 1000, -7 }, { 1625, 654, 1000, 1 }, { 1048573, 2, 3000, 1 }, { 29, 654, 20001, 1 }, { 3, 10, 30000, -7 },
+            { 101, 654, 330948, 1 } };
+        if (quick)
+            nums.resize(6);
+        for (const Num& num : nums)
+        {
+            Pair p;
+            if (!p.setup(num))
+            {
+                fail(num.str() + ": rejected (" + p.error + ")");
+                continue;
+            }
+            CudaState& st = static_cast<CudaState&>(*p.ds);
+            DwtLayout& layout = st.layout();
+            int L = layout.L();
+            DwtRefEngine ref;
+            ref.init(layout);
+            DwtEngine* e = st.engine();
+            void *dx, *dy, *fx, *fy, *dz;
+            size_t bytes = L*sizeof(int64_t);
+            if (dwt_engine_alloc(e, bytes, &dx) != 0 || dwt_engine_alloc(e, bytes, &dy) != 0 || dwt_engine_alloc(e, bytes, &dz) != 0 ||
+                dwt_engine_alloc(e, dwt_engine_fft_bytes(e), &fx) != 0 || dwt_engine_alloc(e, dwt_engine_fft_bytes(e), &fy) != 0)
+            {
+                fail(num.str() + ": " + dwt_engine_last_error());
+                continue;
+            }
+            int mismatches = 0, compared = 0, ambiguous = 0;
+            double max_err = 0;
+            int trials = quick ? 4 : 8;
+            for (int trial = 0; trial < trials; trial++)
+            {
+                std::vector<int64_t> x(L), y(L), Z(L), Zref(L);
+                for (int j = 0; j < L; j++)
+                {
+                    int64_t B = layout.base(j);
+                    x[j] = trial == 0 ? -(B/2) : trial == 1 ? (j%2 ? B - B/2 - 1 : -(B/2)) : random_range(-(B/2), B - B/2 - 1);
+                    y[j] = random_range(-(B/2), B - B/2 - 1);
+                }
+                bool square = trial%2 == 0;
+                std::vector<std::complex<double>> f, g;
+                ref.forward(x.data(), f);
+                if (square)
+                    for (auto& v : f)
+                        v = v*v;
+                else
+                {
+                    ref.forward(y.data(), g);
+                    for (size_t i = 0; i < f.size(); i++)
+                        f[i] = f[i]*g[i];
+                }
+                double err = ref.inverse_round(f, Zref.data());
+                max_err = std::max(max_err, err);
+                int rc = dwt_engine_upload(e, dx, x.data(), bytes) | dwt_engine_upload(e, dy, y.data(), bytes) |
+                    dwt_engine_forward(e, (int64_t*)dx, fx) | (square ? 0 : dwt_engine_forward(e, (int64_t*)dy, fy)) |
+                    dwt_engine_pointwise(e, fx, square ? fx : fy, fx) | dwt_engine_inverse_round(e, fx, (int64_t*)dz, 0) |
+                    dwt_engine_download(e, Z.data(), dz, bytes) | dwt_engine_clear_errors(e);
+                if (rc != 0)
+                {
+                    fail(num.str() + ": " + dwt_engine_last_error());
+                    break;
+                }
+                // Near 0.5 both engines may round either way (coherent edge digits at large L).
+                if (err > 0.4)
+                {
+                    ambiguous++;
+                    continue;
+                }
+                compared++;
+                for (int j = 0; j < L; j++)
+                    if (Z[j] != Zref[j])
+                        mismatches++;
+            }
+            check(mismatches == 0, num.str() + format(" L=%d: %d words of Z differ from dwtref", L, mismatches));
+            printf("  %-32s L=%-7d %d trials compared, %d with round-off above 0.4 not compared, dwtref round-off %.3f, %d mismatches\n", num.str().data(), L, compared, ambiguous, max_err, mismatches);
+            fflush(stdout);
+        }
+    }
+
+    // Without a usable GPU (run with CUDA_VISIBLE_DEVICES=): setup() throws ArithmeticException with a
+    // message, nothing crashes, and the CPU arithmetics still work. Skipped if a GPU is available.
+    void section_nogpu()
+    {
+        begin("nogpu");
+        std::unique_ptr<ModelState> state(g_dwt->create_state());
+        try
+        {
+            state->setup(3, 2, 1000, 1);
+            skip("a GPU is available");
+            printf("  a GPU is available, run with CUDA_VISIBLE_DEVICES= to test the no-GPU path\n");
+            return;
+        }
+        catch (const ArithmeticException& e)
+        {
+            check(strlen(e.what()) > 0, "setup failed without a message");
+            printf("  cuda setup: %s\n", e.what());
+        }
+        // information_only does not touch the device.
+        g_dwt->information_only = true;
+        try
+        {
+            state->setup(3, 2, 1000, 1);
+            pass();
+            printf("  information_only: %s\n", state->description().data());
+        }
+        catch (const ArithmeticException& e)
+        {
+            fail(std::string("information_only setup threw ") + e.what());
+        }
+        g_dwt->information_only = false;
+        state.reset();
+        for (Arithmetic* a : { g_gmp, g_gwnum, g_dwtref })
+        {
+            if (a == nullptr)
+                continue;
+            std::unique_ptr<ModelState> s(a->create_state());
+            s->setup(3, 2, 1000, 1);
+            std::unique_ptr<ModelArithmetic> ma(s->create_arithmetic());
+            NumModel X(ma.get());
+            ma->init(3, X);
+            for (int i = 0; i < 100; i++)
+                ma->square(X, X);
+            Giant x, y;
+            ma->to_Giant(X, x);
+            y = 3;
+            for (int i = 0; i < 100; i++)
+            {
+                y = y*y;
+                y %= s->N();
+            }
+            check(x == y, a->name() + ": wrong result without a GPU");
+            printf("  %-8s ok\n", a->name().data());
+        }
+    }
+#endif
+
     // Validity limits of design section 4.6: ArithmeticException, never a crash or a wrong answer.
     void section_limits()
     {
@@ -1671,40 +2029,40 @@ namespace
         };
         expect("setup(Giant)", []()
         {
-            std::unique_ptr<ModelState> s(g_dwtref->create_state());
+            std::unique_ptr<ModelState> s(g_dwt->create_state());
             Giant g;
             g = 1000003;
             s->setup(g);
         });
         expect("force_mod_type = Montgomery", []()
         {
-            std::unique_ptr<ModelState> s(g_dwtref->create_state());
-            g_dwtref->force_mod_type = ModType::Montgomery;
+            std::unique_ptr<ModelState> s(g_dwt->create_state());
+            g_dwt->force_mod_type = ModType::Montgomery;
             try
             {
                 s->setup(3, 2, 1000, 1);
             }
             catch (...)
             {
-                g_dwtref->force_mod_type = ModType::Default;
+                g_dwt->force_mod_type = ModType::Default;
                 throw;
             }
-            g_dwtref->force_mod_type = ModType::Default;
+            g_dwt->force_mod_type = ModType::Default;
         });
         expect("next_transform = 1000", []()
         {
-            std::unique_ptr<ModelState> s(g_dwtref->create_state());
-            g_dwtref->next_transform = 1000;
+            std::unique_ptr<ModelState> s(g_dwt->create_state());
+            g_dwt->next_transform = 1000;
             try
             {
                 s->setup(3, 2, 100, 1);
             }
             catch (...)
             {
-                g_dwtref->next_transform = 0;
+                g_dwt->next_transform = 0;
                 throw;
             }
-            g_dwtref->next_transform = 0;
+            g_dwt->next_transform = 0;
         });
         expect("DwtLayout::init, invalid length 14", []()
         {
@@ -1723,16 +2081,28 @@ namespace
 
 namespace
 {
-    const std::vector<std::pair<std::string, void(*)()>> all = {
+    // Sections of the dwtref run, and of the cuda run (roundoff measures dwtref's CPU engine, calibration
+    // and engine are its device counterparts).
+    const std::vector<std::pair<std::string, void(*)()>> all_dwtref = {
         { "limits", section_limits }, { "grid", section_grid }, { "larger", section_larger }, { "boundaries", section_boundaries },
         { "serialization", section_serialization }, { "gwpattern", section_gwpattern }, { "gwnum", section_gwnum }, { "reliable", section_reliable }, { "roundoff", section_roundoff } };
+#ifdef ARITH_CUDA
+    const std::vector<std::pair<std::string, void(*)()>> all_cuda = {
+        { "nogpu", section_nogpu }, { "limits", section_limits }, { "engine", section_engine }, { "calibration", section_calibration }, { "grid", section_grid },
+        { "larger", section_larger }, { "boundaries", section_boundaries }, { "serialization", section_serialization }, { "gwnum", section_gwnum },
+        { "reliable", section_reliable } };
+#endif
 
-    void usage()
+    void usage(const std::vector<std::pair<std::string, void(*)()>>& all)
     {
         std::string names;
         for (auto& s : all)
             names += (names.empty() ? "" : "|") + s.first;
-        printf("Usage: test_dwt [quick] [seed=N] [only=%s] [dump] [v]\n", names.data());
+#ifdef ARITH_CUDA
+        printf("Usage: test_cuda [quick] [seed=N] [only=%s] [arith=cuda|dwtref] [b=<grid rows>] [dump] [v]\n", names.data());
+#else
+        printf("Usage: test_dwt [quick] [seed=N] [only=%s] [b=<grid rows>] [dump] [v]\n", names.data());
+#endif
     }
 }
 
@@ -1740,6 +2110,9 @@ int main(int argc, char *argv[])
 {
     uint64_t seed = 12345;
     std::string only;
+#ifdef ARITH_CUDA
+    g_name = "cuda";
+#endif
     for (int i = 1; i < argc; i++)
     {
         std::string arg = argv[i];
@@ -1753,31 +2126,51 @@ int main(int argc, char *argv[])
             seed = std::stoull(arg.substr(5));
         else if (arg.compare(0, 5, "only=") == 0)
             only = arg.substr(5);
+        else if (arg.compare(0, 6, "arith=") == 0)
+            g_name = arg.substr(6);
+        else if (arg.compare(0, 2, "b=") == 0)
+        {
+            for (size_t pos = 2; pos < arg.size(); )
+            {
+                size_t end = arg.find(',', pos);
+                if (end == std::string::npos)
+                    end = arg.size();
+                grid_bs.push_back(std::stoull(arg.substr(pos, end - pos)));
+                pos = end + 1;
+            }
+        }
         else
         {
-            usage();
+            usage(all_dwtref);
             return 2;
         }
     }
+    g_cuda = g_name == "cuda";
+#ifdef ARITH_CUDA
+    const std::vector<std::pair<std::string, void(*)()>>& all = g_cuda ? all_cuda : all_dwtref;
+#else
+    const std::vector<std::pair<std::string, void(*)()>>& all = all_dwtref;
+#endif
     if (!only.empty() && std::none_of(all.begin(), all.end(), [&](const std::pair<std::string, void(*)()>& s) { return s.first == only; }))
     {
         printf("Unknown section \"%s\".\n", only.data());
-        usage();
+        usage(all);
         return 2;
     }
     rng.seed(seed);
 
+    g_dwt = Arithmetic::get(g_name);
     g_dwtref = Arithmetic::get("dwtref");
     g_gmp = Arithmetic::get("gmp");
     g_gwnum = Arithmetic::get("gwnum");
-    if (g_dwtref == nullptr || g_gmp == nullptr)
+    if (g_dwt == nullptr || (g_name != "dwtref" && g_name != "cuda") || g_gmp == nullptr)
     {
-        printf("dwtref or gmp arithmetic is not available.\n");
+        printf("%s or gmp arithmetic is not available.\n", g_name.data());
         return 1;
     }
-    g_dwtref->max_const_mulby = 4096;
+    g_dwt->max_const_mulby = 4096;
     g_gmp->max_const_mulby = 4096;
-    printf("test_dwt: seed %llu, %s mode, gwnum %s\n", (unsigned long long)seed, quick ? "quick" : "full", g_gwnum != nullptr ? "available" : "not available");
+    printf("test_dwt: %s, seed %llu, %s mode, gwnum %s\n", g_name.data(), (unsigned long long)seed, quick ? "quick" : "full", g_gwnum != nullptr ? "available" : "not available");
 
     for (auto& s : all)
         if (only.empty() || only == s.first)
@@ -1801,9 +2194,12 @@ int main(int argc, char *argv[])
             printf("note [%s] %s\n", s.name.data(), note.data());
     if (passed == 0)
     {
-        printf("\nNo dwtref checks ran.\n");
+        printf("\nNo %s checks ran.\n", g_name.data());
         return 1;
     }
-    printf(failed == 0 ? "\nAll dwtref tests passed.\n" : "\n%d dwtref checks FAILED.\n", failed);
+    if (failed == 0)
+        printf("\nAll %s tests passed.\n", g_name.data());
+    else
+        printf("\n%d %s checks FAILED.\n", failed, g_name.data());
     return failed == 0 ? 0 : 1;
 }
