@@ -43,6 +43,23 @@ namespace arithmetic
         uint64_t generation = 0; // setup() of the state the buffers belong to
     };
 
+    // Round-off measured on the device for one length (design section 5).
+    struct CudaCalibration
+    {
+        double random = -1;     // maximum round-off of a chain of random squarings with mul-by-const
+        double extreme = -1;    // squarings of digits at +-B/2 with random signs, N-1, b^m; reported only
+        double coherent = -1;   // squarings of digits all at -B/2, alternating, (N-1)/2; reported only
+        int squarings = 0;      // length of the random chain
+        bool cached = false;    // read from the calibration cache
+
+        bool valid() const { return squarings > 0; }
+        // The length is accepted on the random chain with the tail factor. Adversarial inputs (digits
+        // at +-B/2) exceed the hard limit at the selected lengths of CRUS-size numbers, as with dwtref
+        // (docs/arithmetic-dwt.md, section 9): they do not arise from squarings of random-looking
+        // residues, and the hard limit reports them if they do.
+        bool accepted(double limit) const { return random*DwtLayout::TAIL_FACTOR <= limit; }
+    };
+
     class CudaState : public ModelState
     {
         friend class ArithmeticCUDA;
@@ -58,6 +75,13 @@ namespace arithmetic
         static constexpr double SUSPECT_ROUNDOFF = 0.35;
         // Round-off that throws ArithmeticException at the next sync point.
         static constexpr double HARD_ROUNDOFF = 0.42;
+        // Calibration: random squarings per length, log2(N)/16 of them within these bounds, so that a
+        // test of a small number spends at most a few percent in it, and adversarial squarings.
+        static constexpr int CALIBRATION_SQUARINGS = 4096;
+        static constexpr int CALIBRATION_MIN_SQUARINGS = 256;
+        static constexpr int CALIBRATION_ADVERSARIAL = 64;
+        // Changes when the device code changes the round-off, invalidates cached calibrations.
+        static constexpr int ENGINE_VERSION = 1;
 
         virtual ~CudaState();
 
@@ -77,6 +101,10 @@ namespace arithmetic
         DwtLayout& layout() { return _layout; }
         // The device engine, loaded on first use if setup() did not load it (information only).
         DwtEngine* engine();
+        // Calibration of the current length; not valid if setup() ran with information_only.
+        const CudaCalibration& calibration() { return _calibration; }
+        // Runs the calibration of the current length on the device (not cached).
+        CudaCalibration calibrate();
         // Reads the device error record (synchronizes).
         void read_errors(DwtEngineErrors& res);
         void clear_errors();
@@ -89,6 +117,8 @@ namespace arithmetic
         void destroy_engine();
         // Frees the buffers of the numbers, keeps the engine.
         void free_numbers();
+        // Cached calibration of the current length, or a new one.
+        CudaCalibration cached_calibration();
         int64_t* alloc_digits();
         void* alloc_fft();
         void* scratch_fft(int i);
@@ -99,6 +129,7 @@ namespace arithmetic
         DwtEngine* _engine = nullptr;
         bool _engine_loaded = false; // the engine holds the tables of _layout
         std::string _device_info;
+        CudaCalibration _calibration;
         uint64_t _generation = 1;
         double _predicted_roundoff = 0;
         double _fft_count = 0;

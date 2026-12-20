@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <mutex>
+#include <random>
 #include "arith_cuda.h"
 
 namespace arithmetic
@@ -59,8 +62,11 @@ namespace arithmetic
         free_numbers();
         _layout.done();
         _engine_loaded = false;
+        _calibration = CudaCalibration();
 
-        int L = DwtLayout::select_length(k, b, n, c, arithmetic()->next_transform, arithmetic()->safety_margin);
+        int skip = arithmetic()->next_transform;
+        double safety_margin = arithmetic()->safety_margin;
+        int L = DwtLayout::select_length(k, b, n, c, skip, safety_margin);
         _layout.init(k, b, n, c, L);
 
         Giant g = _layout.N0();
@@ -80,11 +86,22 @@ namespace arithmetic
             bits++;
         _careful_split = 1LL << ((bits + 1)/2);
 
+        // Design section 5: the predictor proposes the length, a calibration on the device confirms it,
+        // else the next length the predictor accepts is tried. next_transform skips predicted lengths.
         if (!arithmetic()->information_only)
         {
             try
             {
-                load_engine();
+                while (true)
+                {
+                    load_engine();
+                    _calibration = cached_calibration();
+                    if (_calibration.accepted(DwtLayout::MAX_ROUNDOFF - safety_margin))
+                        break;
+                    L = DwtLayout::select_length(k, b, n, c, ++skip, safety_margin);
+                    _layout.init(k, b, n, c, L);
+                    _engine_loaded = false;
+                }
             }
             catch (const ArithmeticException&)
             {
@@ -96,8 +113,15 @@ namespace arithmetic
         _N.reset(new Giant(std::move(g)));
         _fingerprint = N()%3417905339UL;
         _predicted_roundoff = DwtLayout::predict_roundoff(k, b, n, c, L);
-        char buf[300];
-        snprintf(buf, sizeof(buf), "CUDA IBDWT%s%s, %s transform length %d, predicted max roundoff %.3g", _device_info.empty() ? "" : " on ", _device_info.data(), c > 0 ? "negacyclic" : "cyclic", L, _predicted_roundoff*DwtLayout::TAIL_FACTOR);
+        char buf[400];
+        std::string calibrated = "uncalibrated";
+        if (_calibration.valid())
+        {
+            snprintf(buf, sizeof(buf), "calibrated %.3g", _calibration.random*DwtLayout::TAIL_FACTOR);
+            calibrated = buf;
+        }
+        snprintf(buf, sizeof(buf), "CUDA IBDWT%s%s, %s transform length %d, max roundoff predicted %.3g, %s", _device_info.empty() ? "" : " on ", _device_info.data(),
+            c > 0 ? "negacyclic" : "cyclic", L, _predicted_roundoff*DwtLayout::TAIL_FACTOR, calibrated.data());
         _description = buf;
         _transform_length = L;
         _careful_count = 0;
@@ -119,6 +143,7 @@ namespace arithmetic
         free_numbers();
         _layout.done();
         _engine_loaded = false;
+        _calibration = CudaCalibration();
         _description.clear();
         _transform_length = 0;
         _careful_count = 0;
@@ -241,6 +266,195 @@ namespace arithmetic
             load_engine();
         }
         return _engine;
+    }
+
+    // Calibration (design section 5)
+
+    namespace
+    {
+        // Process-wide calibration cache, backed by a small text file. Each line holds the key fields
+        // and the result, tab-separated: version, device, k, b, c, L, round(1000*n/L), random, extreme, coherent, squarings.
+        // ARITH_CUDA_CALIBRATION names the file (default cuda-calibration.txt in the working directory),
+        // an empty value or "none" keeps the cache in memory only.
+        class CalibrationCache
+        {
+        public:
+            bool find(const std::string& key, CudaCalibration& res)
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                load();
+                auto it = _entries.find(key);
+                if (it == _entries.end())
+                    return false;
+                res = it->second;
+                return true;
+            }
+
+            void store(const std::string& key, const CudaCalibration& res)
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                load();
+                _entries[key] = res;
+                if (_path.empty())
+                    return;
+                FILE* f = fopen(_path.data(), "a");
+                if (f == nullptr)
+                    return;
+                fprintf(f, "%s\t%.6f\t%.6f\t%.6f\t%d\n", key.data(), res.random, res.extreme, res.coherent, res.squarings);
+                fclose(f);
+            }
+
+        private:
+            void load()
+            {
+                if (_loaded)
+                    return;
+                _loaded = true;
+                const char* env = getenv("ARITH_CUDA_CALIBRATION");
+                _path = env != nullptr ? env : "cuda-calibration.txt";
+                if (_path == "none")
+                    _path.clear();
+                if (_path.empty())
+                    return;
+                FILE* f = fopen(_path.data(), "r");
+                if (f == nullptr)
+                    return;
+                char line[1024];
+                while (fgets(line, sizeof(line), f) != nullptr)
+                {
+                    std::string str(line);
+                    while (!str.empty() && (str.back() == '\n' || str.back() == '\r'))
+                        str.pop_back();
+                    // The key is the first 7 fields.
+                    size_t pos = 0;
+                    for (int i = 0; i < 7 && pos != std::string::npos; i++)
+                        pos = str.find('\t', pos + (i > 0 ? 1 : 0));
+                    if (pos == std::string::npos || str[0] == '#')
+                        continue;
+                    CudaCalibration res;
+                    if (sscanf(str.data() + pos + 1, "%lf\t%lf\t%lf\t%d", &res.random, &res.extreme, &res.coherent, &res.squarings) != 4 || !res.valid())
+                        continue;
+                    _entries[str.substr(0, pos)] = res;
+                }
+                fclose(f);
+            }
+
+        private:
+            std::mutex _mutex;
+            bool _loaded = false;
+            std::string _path;
+            std::map<std::string, CudaCalibration> _entries;
+        };
+
+        CalibrationCache& calibration_cache()
+        {
+            static CalibrationCache cache;
+            return cache;
+        }
+    }
+
+    CudaCalibration CudaState::cached_calibration()
+    {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%d\t%s\t%llu\t%llu\t%lld\t%d\t%ld", ENGINE_VERSION, _device_info.data(), (unsigned long long)_layout.k(), (unsigned long long)_layout.b(),
+            (long long)_layout.c(), _layout.L(), std::lround(1000.0*_layout.n()/_layout.L()));
+        std::string key = buf;
+        CudaCalibration res;
+        if (calibration_cache().find(key, res))
+        {
+            res.cached = true;
+            return res;
+        }
+        res = calibrate();
+        calibration_cache().store(key, res);
+        return res;
+    }
+
+    CudaCalibration CudaState::calibrate()
+    {
+        DwtEngine* e = engine();
+        int L = _layout.L();
+        std::mt19937_64 rng(0x5EEDCA1Bu + L);
+        std::vector<int64_t> d(L);
+        auto random_digits = [&](bool extreme)
+        {
+            for (int j = 0; j < L; j++)
+            {
+                int64_t B = _layout.base(j);
+                if (extreme)
+                    d[j] = (rng() & 1) ? B - B/2 - 1 : -(B/2);
+                else
+                    d[j] = (int64_t)(rng()%(uint64_t)B) - B/2;
+            }
+        };
+        int64_t* X = alloc_digits();
+        void* f = scratch_fft(0);
+        auto square = [&](int64_t mulby)
+        {
+            check(dwt_engine_forward(e, X, f));
+            check(dwt_engine_pointwise(e, f, f, f));
+            check(dwt_engine_mul_carry(e, f, X, mulby, 0, 0, 0, -1));
+        };
+        DwtEngineErrors record;
+        CudaCalibration res;
+
+        // A chain of random squarings, mul-by-const on every other one, as in a Fermat test.
+        random_digits(false);
+        check(dwt_engine_upload(e, X, d.data(), L*sizeof(int64_t)));
+        check(dwt_engine_clear_errors(e));
+        double bits = std::log2((double)_layout.k()) + _layout.n()*std::log2((double)_layout.b());
+        int squarings = (int)std::min((double)CALIBRATION_SQUARINGS, std::max((double)CALIBRATION_MIN_SQUARINGS, bits/16));
+        for (int i = 0; i < squarings; i++)
+            square((i & 1) ? 3 : 1);
+        check(dwt_engine_read_errors(e, &record));
+        res.random = record.max_err;
+        res.squarings = squarings;
+
+        // Adversarial inputs. Coherent: all digits at -B/2, alternating -B/2 and B/2, (N-1)/2 (for odd b
+        // every digit is about B/2). Extreme: N-1, powers of b and digits at +-B/2 with random signs.
+        check(dwt_engine_clear_errors(e));
+        Giant N0 = _layout.N0();
+        for (int i = 0; i < CALIBRATION_ADVERSARIAL; i++)
+        {
+            if (i == 0 || i == 1)
+            {
+                for (int j = 0; j < L; j++)
+                {
+                    int64_t half = _layout.base(j)/2;
+                    d[j] = i == 0 || j%2 == 0 ? -half : _layout.base(j) - half - 1;
+                }
+            }
+            else if (i == 2 || i == 3)
+            {
+                Giant x = N0 - 1;
+                if (i == 2)
+                    x >>= 1;
+                _layout.residue_to_digits(x, d.data());
+            }
+            else if (i < 8)
+            {
+                Giant x;
+                x = (uint32_t)_layout.b();
+                x = power(std::move(x), (int32_t)(rng()%(_layout.n() + 1)));
+                x %= N0;
+                _layout.residue_to_digits(x, d.data());
+            }
+            else
+                random_digits(true);
+            check(dwt_engine_upload(e, X, d.data(), L*sizeof(int64_t)));
+            square(1);
+            if (i == 2)
+            {
+                check(dwt_engine_read_errors(e, &record));
+                res.coherent = record.max_err;
+                check(dwt_engine_clear_errors(e));
+            }
+        }
+        check(dwt_engine_read_errors(e, &record));
+        res.extreme = record.max_err;
+        check(dwt_engine_clear_errors(e));
+        _free_digits.push_back(X);
+        return res;
     }
 
     int64_t* CudaState::alloc_digits()
