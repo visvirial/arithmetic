@@ -21,6 +21,8 @@ namespace
     const double SEGMENT_BITS = 64; // minimum bits of the word bases of a segment before its last word
     const int MAX_WRAPS = 64;       // carry wraps of a single-segment carry pass
 
+    // Porting (docs/arithmetic-dwt.md, porting notes): __int128 needs a host compiler with 128-bit
+    // integers (not MSVC), and record_op_err() assumes 32-lane warps (not wave64 HIP).
     typedef __int128 int128;
 
     struct DeviceRecord
@@ -350,7 +352,16 @@ namespace
     int fail(const char* what, cudaError_t err)
     {
         g_error = std::string(what) + ": " + cudaGetErrorString(err);
+        // A failed runtime call (an out-of-memory cudaMalloc, say) leaves its error pending, and the
+        // next LAUNCH_CHECK would report it. Sticky errors stay set either way.
+        (void)cudaGetLastError();
         return 1;
+    }
+
+    // Clears the pending error of unchecked calls (cleanup paths).
+    void clear_pending_error()
+    {
+        (void)cudaGetLastError();
     }
 }
 
@@ -401,7 +412,7 @@ extern "C" int dwt_engine_device_info(int device, char* buf, size_t size)
     cudaDeviceProp prop;
     CUDA_CHECK("cudaGetDeviceProperties", cudaGetDeviceProperties(&prop, device));
     int runtime = 0;
-    cudaRuntimeGetVersion(&runtime);
+    CUDA_CHECK("cudaRuntimeGetVersion", cudaRuntimeGetVersion(&runtime));
     char fft[64] = "cuFFT ?";
     if (dwt_fft_version(fft, sizeof(fft)) != 0)
         return 1;
@@ -421,10 +432,12 @@ namespace
         return 0;
     }
 
+    // Queued on the engine stream: the legacy NULL stream does not order against a non-blocking
+    // stream. load_tables() synchronizes before the host vectors are freed.
     template<class T>
-    int upload_table(T* dst, const T* src, size_t count)
+    int upload_table(DwtEngine* e, T* dst, const T* src, size_t count)
     {
-        CUDA_CHECK("cudaMemcpy", cudaMemcpy(dst, src, count*sizeof(T), cudaMemcpyHostToDevice));
+        CUDA_CHECK("cudaMemcpyAsync", cudaMemcpyAsync(dst, src, count*sizeof(T), cudaMemcpyHostToDevice, e->stream));
         return 0;
     }
 
@@ -491,7 +504,8 @@ namespace
         return 0;
     }
 
-    // Loads the tables of a number. The stream must be idle.
+    // Loads the tables of a number and clears the error record, on the engine stream, and waits for
+    // the copies: the next work on the stream sees the new tables, and the host arrays of p may be freed.
     int load_tables(const DwtEngineParams* p, DwtEngine* e)
     {
         int L = e->L;
@@ -501,7 +515,7 @@ namespace
         t.H = t.negacyclic ? L/2 : L/2 + 1;
         std::vector<int> starts = segment_starts(p->base, L);
         t.segments = (int)starts.size() - 1;
-        if (upload_table(e->seg_start, starts.data(), starts.size()) != 0)
+        if (upload_table(e, e->seg_start, starts.data(), starts.size()) != 0)
             return 1;
         t.seg_start = e->seg_start;
         t.c = p->c;
@@ -509,25 +523,26 @@ namespace
         t.suspect = p->suspect_roundoff;
         if (t.negacyclic)
         {
-            if (upload_table((double2*)e->weight0, (const double2*)p->weight0, t.H) != 0 || upload_table((double2*)e->weight1, (const double2*)p->weight1, t.H) != 0 ||
-                upload_table(e->twist, (const double2*)p->twist, t.H) != 0)
+            if (upload_table(e, (double2*)e->weight0, (const double2*)p->weight0, t.H) != 0 || upload_table(e, (double2*)e->weight1, (const double2*)p->weight1, t.H) != 0 ||
+                upload_table(e, e->twist, (const double2*)p->twist, t.H) != 0)
                 return 1;
             t.twist = e->twist;
         }
-        else if (upload_table((double*)e->weight0, p->weight0, L) != 0)
+        else if (upload_table(e, (double*)e->weight0, p->weight0, L) != 0)
             return 1;
-        if (upload_table(e->scale, p->out_scale, L) != 0 || upload_table(e->base, p->base, L) != 0)
+        if (upload_table(e, e->scale, p->out_scale, L) != 0 || upload_table(e, e->base, p->base, L) != 0)
             return 1;
         t.scale = e->scale;
         t.base = e->base;
         t.rep_one = nullptr;
         if (p->rep_one != nullptr)
         {
-            if (upload_table(e->rep_one, p->rep_one, L) != 0)
+            if (upload_table(e, e->rep_one, p->rep_one, L) != 0)
                 return 1;
             t.rep_one = e->rep_one;
         }
-        CUDA_CHECK("cudaMemset", cudaMemset(t.rec, 0, sizeof(DeviceRecord)));
+        CUDA_CHECK("cudaMemsetAsync", cudaMemsetAsync(t.rec, 0, sizeof(DeviceRecord), e->stream));
+        CUDA_CHECK("cudaStreamSynchronize", cudaStreamSynchronize(e->stream));
         return 0;
     }
 }
@@ -571,6 +586,7 @@ extern "C" int dwt_engine_free_buffers(DwtEngine* e)
     for (void* p : e->allocations)
         cudaFree(p);
     e->allocations.clear();
+    clear_pending_error();
     return 0;
 }
 
@@ -587,6 +603,7 @@ extern "C" void dwt_engine_destroy(DwtEngine* e)
         cudaFree(p);
     if (e->stream != nullptr)
         cudaStreamDestroy(e->stream);
+    clear_pending_error();
     delete e;
 }
 

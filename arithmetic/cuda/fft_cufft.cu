@@ -1,7 +1,12 @@
 // FFT adapter of the DWT engine: cuFFT.
 // cuFFT is loaded at run time with dlopen, so a binary with the cuda arithmetic starts and runs
 // the CPU arithmetics on machines without a GPU or without the CUDA libraries.
+// The loader is POSIX only (dlopen, libcufft.so.12, $CUDA_PATH/lib64); the Windows build (M3) needs
+// a LoadLibrary/GetProcAddress path for cufft64_12.dll (docs/arithmetic-dwt.md, porting notes).
 
+#ifdef _WIN32
+#error "fft_cufft.cu: the cuFFT loader is POSIX only, port it to LoadLibrary for Windows."
+#endif
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>

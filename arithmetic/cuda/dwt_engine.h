@@ -8,8 +8,9 @@
 //
 // Every function returns 0 on success and nonzero on failure; dwt_engine_last_error() describes
 // the last failure of the calling thread. Device operations are queued on the engine's stream and
-// run asynchronously. Only dwt_engine_download(), dwt_engine_read_errors() and dwt_engine_sync()
-// wait for the device.
+// run asynchronously. These calls wait for the device: dwt_engine_create(), dwt_engine_reset(),
+// dwt_engine_free_buffers(), dwt_engine_destroy(), dwt_engine_download(), dwt_engine_read_errors(),
+// dwt_engine_write_errors() and dwt_engine_sync().
 //
 // Digits are int64 vectors of L words, FFT buffers hold dwt_engine_fft_bytes() bytes. Number
 // buffers come from dwt_engine_alloc() and are freed by dwt_engine_free_buffers(),
