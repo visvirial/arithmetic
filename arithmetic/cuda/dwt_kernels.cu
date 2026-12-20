@@ -19,6 +19,7 @@ namespace
     const int BLOCK = 128;      // threads per block
     const int SEGMENT = 32;     // minimum words per thread in the carry kernels
     const double SEGMENT_BITS = 64; // minimum bits of the word bases of a segment before its last word
+    const int MAX_WRAPS = 64;       // carry wraps of a single-segment carry pass
 
     typedef __int128 int128;
 
@@ -271,7 +272,9 @@ namespace
     // the top word, in units of k*b^n == -c) and ripple it until it is absorbed. The word bases of a
     // segment hold at least SEGMENT_BITS bits before its last word, so whatever reaches that word is
     // at most about 1 and stays there: the digits are valid but not strictly balanced.
-    // With a single segment the carry out of the top word wraps again, a few times at most.
+    // With a single segment (tiny N) the carry out of the top word wraps again until it is absorbed:
+    // each wrap divides it by k*b^n/|c| >= 2, so MAX_WRAPS passes leave at most 1 in the top word
+    // (2|c| close to k*b^n, as in 1*2^20+524287, needs about 20 wraps).
     // finish != 0 closes the op: 1 normal, 2 careful.
     __global__ void carry_pass2(Tables t, int64_t* d, int finish, int op)
     {
@@ -283,7 +286,7 @@ namespace
             int j1 = t.seg_start[s + 1];
             for (int pass = 0; carry != 0; pass++)
             {
-                bool wrap = t.segments == 1 && pass < 4;
+                bool wrap = t.segments == 1 && pass < MAX_WRAPS;
                 int j;
                 for (j = j0; j < j1 && carry != 0; j++)
                 {
