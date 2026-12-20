@@ -368,6 +368,23 @@ namespace
 #define CUDA_CHECK(what, x) do { cudaError_t err_ = (x); if (err_ != cudaSuccess) return fail(what, err_); } while (0)
 #define LAUNCH_CHECK(what) CUDA_CHECK(what, cudaGetLastError())
 
+// Operations the host may queue ahead of the device. Each op ends with an event; before
+// queueing more, the host sleeps on the event of the op INFLIGHT_OPS back. Without this
+// the host runs ahead until the launch queue is full and then spins inside the driver.
+#define INFLIGHT_OPS 3
+
+// Make the host sleep instead of spin while it waits for the device. The flag must be set
+// before the primary context is created; if it already exists, keep its flags.
+static void set_blocking_sync()
+{
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+    if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess)
+        cudaGetLastError();
+}
+
 struct DwtEngine
 {
     int device = 0;
@@ -375,6 +392,8 @@ struct DwtEngine
     int negacyclic = 0;
     Tables t;
     cudaStream_t stream = nullptr;
+    cudaEvent_t inflight[INFLIGHT_OPS] = {};
+    long long ops_queued = 0;
     DwtFFT* fft = nullptr;
     size_t fft_bytes = 0;
     // Tables, allocated once for L and reloaded by dwt_engine_reset().
@@ -403,6 +422,7 @@ extern "C" const char* dwt_engine_last_error(void)
 extern "C" int dwt_engine_device_info(int device, char* buf, size_t size)
 {
     int count = 0;
+    set_blocking_sync();
     CUDA_CHECK("cudaGetDeviceCount", cudaGetDeviceCount(&count));
     if (device < 0 || device >= count)
     {
@@ -467,8 +487,11 @@ namespace
     // Stream, FFT plan and table buffers for (device, L, transform type).
     int create(const DwtEngineParams* p, DwtEngine* e)
     {
+        set_blocking_sync();
         CUDA_CHECK("cudaSetDevice", cudaSetDevice(p->device));
         CUDA_CHECK("cudaStreamCreate", cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking));
+        for (int i = 0; i < INFLIGHT_OPS; i++)
+            CUDA_CHECK("cudaEventCreate", cudaEventCreateWithFlags(&e->inflight[i], cudaEventBlockingSync | cudaEventDisableTiming));
         int L = p->L;
         e->L = L;
         e->negacyclic = p->negacyclic != 0;
@@ -601,6 +624,9 @@ extern "C" void dwt_engine_destroy(DwtEngine* e)
         cudaFree(p);
     for (void* p : e->tables)
         cudaFree(p);
+    for (int i = 0; i < INFLIGHT_OPS; i++)
+        if (e->inflight[i] != nullptr)
+            cudaEventDestroy(e->inflight[i]);
     if (e->stream != nullptr)
         cudaStreamDestroy(e->stream);
     clear_pending_error();
@@ -684,6 +710,12 @@ namespace
         LAUNCH_CHECK("carry kernel");
         carry_pass2<<<blocks(t.segments), BLOCK, 0, e->stream>>>(t, d, finish, op);
         LAUNCH_CHECK("carry kernel");
+        // Every op ends here: bound how far the host runs ahead (see INFLIGHT_OPS).
+        cudaEvent_t& ev = e->inflight[e->ops_queued % INFLIGHT_OPS];
+        if (e->ops_queued >= INFLIGHT_OPS)
+            CUDA_CHECK("cudaEventSynchronize", cudaEventSynchronize(ev));
+        CUDA_CHECK("cudaEventRecord", cudaEventRecord(ev, e->stream));
+        e->ops_queued++;
         return 0;
     }
 }
