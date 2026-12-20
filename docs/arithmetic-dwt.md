@@ -9,7 +9,7 @@ Source files:
 - `arithmetic/arith_dwtref.{h,cpp}`: `ArithmeticDwtRef` ("dwtref"), `DwtRefState`, `DwtRefArithmetic`, `CarefulDwtRefArithmetic`, `ReliableDwtRefArithmetic`, the FFT `DwtRefFFT` and the engine `DwtRefEngine`.
 - `arithmetic/arith_cuda.{h,cpp}`: `ArithmeticCUDA` ("cuda"), `CudaState`, `CudaArithmetic`, `CarefulCudaArithmetic`, `ReliableCudaArithmetic` (host classes, normal C++ compiler).
 - `arithmetic/cuda/dwt_engine.h`: the C ABI between the host classes and the device code; `cuda/dwt_kernels.cu` (kernels, device error record), `cuda/fft_cufft.cu` (cuFFT adapter).
-- `arithmetic/test/test_dwt.cpp`: the differential test (§10).
+- `arithmetic/test/test_dwt.cpp`: the differential test, built as `test_dwt` against dwtref (§10) and as `test_cuda` against cuda (§11).
 
 Companions: `arithmetic-foundation.md` (the `ModelState`/`ModelArithmetic` interface and gwnum's serialization), `task-lifecycle.md` (the `Reliable` protocol used by `Task`).
 
@@ -173,6 +173,8 @@ make dwtref      # prst-dwtref: PRST with the "dwtref" arithmetic registered
 make dwt-test    # test_dwt: the differential test (links gwnum for cross-loading)
 ```
 
+The same source built with `-DARITH_CUDA` is `test_cuda` (`make cuda-test`, §11).
+
 Header dependencies are not tracked: after changing `dwt_layout.h` or `arith_dwtref.h`, remove `dwt_layout.o arith_dwtref.o test_dwt.o`.
 
 ### test_dwt
@@ -212,42 +214,104 @@ The `special`, `prime`, `deterministic` and `gfn13` subsets contain numbers of 1
 
 ## 11. The CUDA engine
 
-`cuda` (`ArithmeticCUDA : ArithmeticGPU`, `-arithmetic cuda -gpu N`) runs the algorithm of `dwtref` on the GPU: the same `DwtLayout`, the same length selection, tables, constants, careful split, error record and Reliable protocol, so every method has the semantics of the `dwtref` row in §8. Numbers stay on the device between ops; data is copied to the host only by `to_Giant`/`to_string`/`cmp`, `serialize` and the error-record reads at sync points, and copied to the device by `init`.
+`cuda` (`ArithmeticCUDA : ArithmeticGPU`, `-arithmetic cuda -gpu N`) runs the algorithm of `dwtref` on the GPU: the same `DwtLayout`, the same predictor, tables, constants, careful split, error record and Reliable protocol, so every method has the semantics of the `dwtref` row in §8. Numbers stay on the device between ops; data is copied to the host only by `to_Giant`/`to_string`/`cmp`, `serialize` and the error-record reads at sync points, and copied to the device by `init`.
 
-Structure:
-- **Host classes** (`arith_cuda.{h,cpp}`, normal C++ compiler, no CUDA headers): `CudaState` builds the tables from `DwtLayout` in double-double (as `DwtRefEngine::init`), owns the engine, a free list of device digit and FFT buffers and the scratch buffers. A `CudaNum` holds device digits (int64, always valid) and an optional cached forward transform. The buffers of a number belong to one `setup()`; `done()` destroys the engine and frees all of them, and a number of an earlier setup is rejected (`ArithmeticException`) when read and reallocated when written.
-- **C ABI** (`cuda/dwt_engine.h`): create/destroy, alloc, upload/download/copy, forward (plain and split), pointwise (plain and the 3-product split), inverse + round, inverse + round + constants + carry, carry from integers, linear combination + normalization, error record read/clear. Every call is queued on one stream per state; only download, the error-record read and sync wait for the device.
+### Structure
+
+- **Host classes** (`arith_cuda.{h,cpp}`, normal C++ compiler, no CUDA headers): `CudaState` builds the tables from `DwtLayout` in double-double (as `DwtRefEngine::init`), owns the engine, a free list of device digit and FFT buffers and the scratch buffers. A `CudaNum` holds device digits (int64, always valid) and an optional cached forward transform.
+- **Engine lifetime**: `done()` frees the buffers of the numbers only. The engine (stream, cuFFT plan and table buffers) is kept, and the next `setup()` with the same device, length and transform type only reloads the tables (`dwt_engine_reset`). This keeps re-setup cheap for Pocklington's `max_const_mulby` change, `-test`, batch mode and `reinit_model_state`; a different length creates a new engine, and the state's destructor destroys it. The buffers of a number belong to one `setup()`: a number of an earlier setup is rejected (`ArithmeticException`) when read and reallocated when written.
+- **C ABI** (`cuda/dwt_engine.h`): create/reset/destroy, alloc and free of the number buffers, upload/download/copy, forward (plain and split), pointwise (plain and the 3-product split), inverse + round, inverse + round + constants + carry, carry from integers, linear combination + normalization, error record read/clear/write (write is for tests). Every call is queued on one stream per state; only download, the error-record read, reset and sync wait for the device.
 - **Kernels** (`cuda/dwt_kernels.cu`): weighting (`c > 0` right-angle, `c < 0` real), pointwise products, rounding, and the carry. **FFT** (`cuda/fft_cufft.cu`): cuFFT, in place, Z2Z of length L/2 for `c > 0`, D2Z/Z2D of length L for `c < 0`. cuFFT is loaded with `dlopen` (`libcufft.so.12`, then `$CUDA_PATH/lib64` or `/usr/local/cuda/lib64`).
 
-Product pipeline (`mul`, `square`): weight + forward FFT of each operand that has no cached transform (into the operand with `ARGn_TRANSFORM`, else into scratch), pointwise product, inverse FFT, then two carry kernels:
+### Product pipeline
+
+`mul`, `square`: weight + forward FFT of each operand that has no cached transform (into the operand with `ARGn_TRANSFORM`, else into scratch), pointwise product, inverse FFT, then two carry kernels:
 - **pass 1**, one thread per segment: unweight, round (round-off into the current op's slot of the error record, NaN/inf as 1), then `X = ((Z + rep(addin))*mulby + rep(postaddin)) + carry` in 128-bit integers, which makes mul-by-const exact for any `Z` (`dwtref` multiplies normalized digits instead; the value is the same), and balanced digits `X - q*B` with `q = floor((X + B/2)/B)`;
 - **pass 2**: the carry out of each segment goes into the next one (out of the top word, multiplied by `-c`, into word 0) and ripples until it is absorbed. It also closes the op in the error record (maximum, suspect op ids, careful flag), so no separate kernel or host sync is needed.
 
-Segments have at least 32 words and at least 64 bits of word bases before their last word, so a carry entering a segment is absorbed inside it; what reaches the last word (at most about 1) stays there. Device digits are therefore valid but not strictly balanced; `serialize` normalizes exactly on the host, `to_Giant` evaluates any digits. Fixed 32-word segments, as in the prototype, failed for `101*65537^18+3`: with `n < L` most words have width 0, the last segment held only zero-width words and the top word (base k), and the unabsorbed carry made the top digit grow from op to op until the careful split overflowed int64. A single segment (tiny N) wraps the top carry a few times inside the thread.
+Segments have at least 32 words and at least 64 bits of word bases before their last word, so a carry entering a segment is absorbed inside it; what reaches the last word (at most about 1) stays there. Device digits are therefore valid but not strictly balanced; `serialize` normalizes exactly on the host, `to_Giant` evaluates any digits. Fixed 32-word segments, as in the prototype, failed for `101*65537^18+3`: with `n < L` most words have width 0, the last segment held only zero-width words and the top word (base k), and the unabsorbed carry made the top digit grow from op to op until the careful split overflowed int64.
+
+A single segment (tiny N) wraps the carry out of the top word inside the thread until it is absorbed. Each wrap divides it by `k*b^n/|c| >= 2`, so at most 64 wraps are made and what is left (at most about 1) stays in the top word. The first version stopped after 4 wraps, which is not enough when `2|c|` is close to `k*b^n`: for `1*2^20+524287` the top digit grew until int64 overflowed and the calibration rejected every length (`test_cuda only=limits`).
 
 Integer overflow anywhere (a segment carry or a careful recombination beyond int64) sets the round-off to 1, so it is reported by the hard limit, never silent.
 
 `add`, `sub`, `neg`, `mul(int32)` and `add/sub(int32)` run pass 1 and 2 on `ca*a + cb*b + rep(s)`. Careful products use `S = 2^ceil(bits/2)` with `bits` the bit length of the largest word base (`dwtref` uses the largest digit of the operands, which would need a host sync), 4 forward and 3 inverse transforms (2 forward for a square), and recombine `(hh*S + (hl+lh))*S + ll` in the rounding kernel.
 
-Length selection is `DwtLayout::select_length` with the predictor of §6, fitted to `dwtref`; it is conservative for the GPU too (for example `101*654^330948+1` at L = 373248: predicted 0.234 per op, measured maximum 0.10 over 3000 squarings with mul-by-const). There is no device calibration yet; `information_only` creates no engine at setup (it is created on first use).
+### Length selection and calibration
 
-Error detection is that of §5: `to_Giant`, `cmp` and `serialize` read the device record and throw `ArithmeticException` above 0.42, and `ReliableCudaArithmetic::check()` applies the deferred protocol. With a forced short length (`-fft safety -3`) PRST restarts and moves to longer lengths with both, and ends with the GMP RES64.
+The predictor of §6 proposes the length: `select_length(k, b, n, c, next_transform, safety_margin)`. On first use of a length, `CudaState::calibrate()` measures it on the device:
+- a chain of squarings of random balanced digits with mul-by-const 3 on every other op, `log2(N)/16` squarings but at least 256 and at most 4096 (4096 above 65536 bits), so that a `-test` of a small number spends only a few percent in it;
+- 64 squarings of adversarial inputs: *coherent* (all digits at `-B/2`, alternating `-B/2` and `B/2`, `(N-1)/2`, whose digits are all about `B/2` for odd b) and *extreme* (N-1, four powers of b, 56 vectors of digits at `+-B/2` with random signs).
 
-### Building
+The length is accepted if `random*TAIL_FACTOR <= MAX_ROUNDOFF - safety_margin`, the predictor's criterion with the measurement in place of the prediction. Otherwise the next length the predictor accepts is tried (so `next_transform` skips predicted lengths, and a rejection moves further).
+
+The adversarial results are recorded but do not decide. At CRUS sizes they exceed the hard limit at every reasonable length: `101*654^330948+1` at L = 373248 measures 0.107 for the random chain, 0.41 for the extreme inputs and 0.5 for the coherent ones, and the extreme inputs still measure 0.34 to 0.5 up to L = 414720, where the random chain is at 0.033. Accepting on them would move CRUS numbers to lengths 10% or more above gwnum's. These inputs do not arise from squarings of random-looking residues. Powers of b for k > 1 are coherent too, because `b^m*k^-1 mod N0` has periodic digits (`3*2^1000000+1`: extreme 0.44). `dwtref` behaves the same way (§9). The hard limit usually reports such inputs, but not always (see the known limits below).
+
+Measured with `test_cuda only=calibration` (RTX 3080; b in {2, 3, 10, 654, 65537}, k in {1, 3, 101, 251, 2^20-3}, c in {+1, -1, +3, -7, +-1625}, about 3000 and 30000 bits, safety margins 0, -0.1 and -0.2, and seven numbers of 0.9 to 3.1 million bits): the random chain is below the prediction everywhere, at most 0.70 of it (`1048573*2^29981-1`, L = 31104: 0.225 against 0.321), and typically 0.2 to 0.5 of it. At CRUS sizes: `101*654^330948+1` L = 373248 0.107 (predicted 0.234), `29*654^331871+1` L = 337500 0.093 (0.224), `144*654^331885+1` L = 388800 0.090 (0.222). No length chosen by the predictor was rejected. So the predictor fitted to `dwtref` is conservative on the GPU as well, and the calibration is a check, not yet a way to choose shorter lengths (that needs a predictor refitted to device measurements, M3).
+
+**Cache.** Results are cached in the process and in a text file, keyed by the engine version (`CudaState::ENGINE_VERSION`, changed when the device code changes the round-off), the device description (name, CUDA runtime, cuFFT version), k, b, c, L and `round(1000*n/L)`; numbers of the same length class share an entry. The file is `cuda-calibration.txt` in the working directory, where PRST writes its checkpoints. The environment variable `ARITH_CUDA_CALIBRATION` names another file, and an empty value or `none` keeps the cache in memory only. One tab-separated line per entry is appended: the 7 key fields, then the random, extreme and coherent round-off and the number of random squarings. Lines that do not parse are ignored; deleting the file forces a new calibration. Processes sharing a directory may append the same entry twice, which is harmless. A calibration at CRUS size costs about 4 s on a shared RTX 3080, once per length class and directory.
+
+`information_only` (`-info`) creates no engine and runs no calibration; the description then says "uncalibrated". Otherwise the description is, for example, "CUDA IBDWT on NVIDIA GeForce RTX 3080, CUDA 13.5, cuFFT 12.5.0, negacyclic transform length 373248, max roundoff predicted 0.328, calibrated 0.15": both numbers are full-run estimates, the round-off times the tail factor 1.4.
+
+### Error detection
+
+That of §5:
+- the device record is updated by every product (in the carry kernel, no extra sync);
+- `to_Giant`, `cmp` and `serialize` read it and throw `ArithmeticException` above `HARD_ROUNDOFF = 0.42`, so Task restarts from the last state and eventually moves to the next length;
+- `ReliableCudaArithmetic` (`-check always`, near the length limit, or after a Gerbicz-Li failure) applies the deferred protocol: `check()` at each commit reads the record, replays the recorded suspect ops carefully with all their options, and sets `failure_flag` for a careful op over the threshold, a normal op over the hard limit or more than 8 suspect ops in one window, as `ReliableDwtRefArithmetic`;
+- `set_next_ops_carefully(n)` runs the next n products of the normal arithmetic carefully.
+
+With a forced short length (`-fft safety -3`, `-check always` or not) PRST restarts and moves to longer lengths, and ends with the GMP RES64.
+
+### Requirements and building
 
 ```
 make cuda        # prst-cuda: PRST with the "cuda" arithmetic registered
+make cuda-test   # test_cuda: test_dwt.cpp built against cuda (dwtref and gwnum linked in as references)
 ```
 
-nvcc compiles `cuda/*.cu` for `sm_86` plus `compute_75` PTX (`CUDA_ARCH` overrides it, `CUDA_PATH` the toolkit, default `/usr/local/cuda`). Linking: cudart statically, glibc dynamically (cudart loads `libcuda.so.1` with `dlopen`), libstdc++, libgcc and GMP statically, and cuFFT at run time with `dlopen` (static cuFFT would add about 250 MB). So `prst-cuda` starts on machines without a GPU, a driver or the CUDA libraries, lists `cuda` in `-arithmetic list` and runs `-arithmetic gwnum`/`gmp`; no CUDA call is made before `setup()`. `-arithmetic cuda` then reports "FFT setup error: cuda: ...". Plain `make` is unchanged.
+- Building: the CUDA toolkit (nvcc, `libcudart_static`, cuFFT headers), tested with CUDA 13.5 and gcc 15. nvcc compiles `cuda/*.cu` for `sm_86` plus `compute_75` PTX (`CUDA_ARCH` overrides it, `CUDA_PATH` the toolkit, default `/usr/local/cuda`).
+- Running: an NVIDIA GPU with FP64 and a driver for the CUDA runtime used, and cuFFT 12 (`libcufft.so.12`, from the toolkit or the redistributable package) in the library path, `$CUDA_PATH/lib64` or `/usr/local/cuda/lib64`.
+- Linking: cudart statically, glibc dynamically (cudart loads `libcuda.so.1` with `dlopen`), libstdc++, libgcc and GMP statically, and cuFFT at run time with `dlopen` (static cuFFT would add about 250 MB). So `prst-cuda` starts on machines without a GPU, a driver or the CUDA libraries, lists `cuda` in `-arithmetic list` and runs `-arithmetic gwnum`/`gmp`; no CUDA call is made before `setup()`. `-arithmetic cuda` then reports "FFT setup error: cuda: ...". Plain `make` is unchanged.
+
+Header dependencies are not tracked: after changing `arith_cuda.h` or `cuda/dwt_engine.h`, remove `arith_cuda.o test_cuda.o dwt_kernels.o fft_cufft.o`.
+
+### test_cuda
+
+```
+./test_cuda [quick] [seed=N] [only=<section>] [arith=cuda|dwtref] [b=2,3,...] [v]
+CUDA_VISIBLE_DEVICES= ./test_cuda only=nogpu
+```
+
+The driver of §10 against `cuda` (`arith=dwtref` runs the dwtref set of sections instead). `b=` restricts the rows of `grid`, so that the full grid can be run in parts. Sections:
+
+| section | what |
+|---|---|
+| `nogpu` | without a usable GPU (`CUDA_VISIBLE_DEVICES=`): `setup()` throws `ArithmeticException` with a message, `information_only` works, gmp, gwnum and dwtref give correct results in the same process. Skipped if a GPU is available |
+| `limits` | as for dwtref (§10), through the cuda state |
+| `engine` | the rounded products Z of the cuda engine equal those of `DwtRefEngine` word for word (squares and products of random and edge digits, up to `101*654^330948+1` at L = 373248). Trials whose round-off is above 0.4 are not compared: there either engine may round either way |
+| `calibration` | the calibrated round-off is below the prediction, the selected length is accepted by its calibration, a second setup reuses the cached result, `information_only` runs no calibration |
+| `grid`, `larger`, `boundaries`, `serialization`, `gwnum`, `reliable` | as for dwtref (§10): every op and option against GMP, chains, adversarial inputs, serialization between lengths, gwnum to cuda and back, the deferred Reliable protocol with injected error records (`dwt_engine_write_errors`) and with forced short lengths |
+
+The `roundoff` and `gwpattern` sections test dwtref's CPU engine and `DwtLayout` and run in `test_dwt` only. The full run takes more than an hour on a shared GPU (the grid is latency-bound: about 0.3 to 0.5 ms per op for small numbers when the GPU is shared); `quick` takes 1 to 2.5 minutes, depending on the other load.
+
+### Supported subset and known limits
+
+- The numbers of §9, with the same lengths: the predictor and the limits are those of `DwtLayout`, and no predicted length has been rejected by the calibration so far.
+- Not supported (as `dwtref`): generic moduli (`setup(Giant)`), forced mod types, zero-padded transforms for large `k*|c|`, `k >= 2^31` (no length), `|c| > 512` above about 10^5 bits (no length). PRST reports "FFT setup error"; the `-test` harness aborts for them (the `freeform` subset, `10957126745325*2^123-1`).
+- Checkpoints are gwnum's format (§7): gwnum to cuda always loads; cuda to gwnum fails loudly ("Can't deserialize to smaller transform") when the cuda length is larger than gwnum's.
+- Small numbers are slower than on the CPU: each op is a few kernel launches and cuFFT calls, about 0.3 to 0.5 ms on a shared RTX 3080 whatever the size, so gwnum is faster below roughly 10^5 bits and even GMP can be (`101*654^5000+1`, 47000 bits: 22.6 s with cuda, 8.5 s with gmp).
+- One `CudaState` per thread; `thread_safe_clone()` is not implemented (nothing in PRST calls it). `-gpu N` selects the device.
+- Device digits are int64: `k*b^(word width)` must fit, which the 31-bit serialization limit (§9) already ensures.
+- Adversarial inputs (digits at `+-B/2`) exceed the hard limit at CRUS sizes (see the calibration above), which reports them. cuFFT rounds coherent data worse than the reference FFT: squaring the residues near `k*b^n/2` of `29*65537^750+-1` at L = 2880 (n < L, all digits near `+-B/2`, one dominant frequency) measures 0.44 to 0.49 with cuda and 0.10 to 0.37 with dwtref, while random data measures 0.02 to 0.04 with both; the forward transforms agree to 2.5e-16 of the largest coefficient, so the difference is in rounding the squared dominant coefficient through the inverse transform. The grid met one such product (an edge value in the random op mix) and the hard limit reported it; `random_ops` now records this as "detected" instead of a failure. Coherent data can also round past 0.5 and measure below the threshold: at the same number the all `-B/2` pattern measured 0.341 and gave a wrong square, so in `test_cuda` the coherent adversarial patterns (all `-B/2`, alternating, `(N-1)/2`) are compared and reported as notes, not failures; the other patterns and all careful squares stay strict. This is the risk of any FFT arithmetic on coherent data. It does not arise from squaring random-looking residues, and PRST's Gerbicz-Li check guards the PRP paths.
 
 ### Status
 
 Checked on an RTX 3080 (CUDA 13.5, cuFFT 12.5.0), with the GPU shared with another job:
-- the result line (prime / composite with RES64 / factor) equals `-arithmetic gmp` and `dwtref` for 264 numbers: b in {2, 3, 10, 12, 654, 65537}, k in {1, 3, 7, 29, 101, 251}, c in {+1, -1, +3, -7}, about 300 and 2000 bits (6 of them get no length, as with `dwtref`), plus known primes (`7*654^26+1`, `3*2^353+1`, `3*2^2208+1`, `3*2^3912+1`, `3*2^1274-1`, `3*2^3276-1`, Mersenne primes up to `2^2203-1`) and Fermat-type numbers (`2^128+1`, `2^256+1`, `10^256+1`, `12^128+1`, `654^64+1`), with the default tests (Proth, Pocklington, Morrison/LLR, Fermat), `-fermat`, `-check always`, `-fft+1` and forced short lengths;
-- mid-size, result equal to `gmp`: `101*654^5000+1`, `29*654^20001+1`, `29*654^20003+1`, `101*654^20000+3`, `3*10^30000-7`, `7*12^30000-1`, `2*65537^8000+1`, and the Mersenne prime `2^86243-1`;
-- checkpoints: `29*654^20003+1` interrupted with gwnum and resumed with cuda, cuda to cuda and cuda to gwnum, each with the uninterrupted RES64;
-- `prst-cuda -test 321plus -arithmetic cuda`: no failure in the first 39% (stopped by a time limit);
-- shared-GPU speed (chained squarings with mul-by-const, not a benchmark): about 1,000-1,400 squarings/s at L = 373248-384000 for `101*654^330948+1`.
+- `test_cuda` (full, run per section and the grid per row because the shared GPU makes it slow): every section passed. limits 1413 checks; engine 11 numbers, Z word for word equal to dwtref (up to `101*654^330948+1` at L = 373248); calibration 1072 checks, no predicted length rejected; grid: every row gives the same cells as `test_dwt` (dwtref), with one product of coherent edge values detected by the hard limit and one undetected wrong square of the coherent all `-B/2` pattern (both at `29*65537^750-1`, L = 2880, above); larger 2135, boundaries 2597, serialization 1027, gwnum 306 (54 skipped: gwnum refuses to load a longer transform, as documented in §7), reliable 23; `CUDA_VISIBLE_DEVICES= ./test_cuda only=nogpu` 5 checks;
+- `prst-cuda -test 321plus`, `321minus`, `b5plus`, `b5minus` and `error` with `-arithmetic cuda`: all completed successfully (about 35, 45, 37, 50 minutes and 3 seconds, four in parallel on the shared GPU);
+- the KBNC cases of `TestPrime` and `TestSpecial` up to about 100000 bits (35 numbers, from `3323*2^86-1` to `27*2^100000-1`, including `1*594^1625-1625`), each run as `prst-cuda -test <number> -arithmetic cuda`: primality or RES64 and the raw certificate equal the values stored in `src/test.data`, and the proof build and certificate checks of the harness passed. `10957126745325*2^123-1` (k >= 2^31) gets no length and aborts the harness, as documented;
+- earlier, with the first version of the engine (no calibration, separate engine per setup): the result line (prime / composite with RES64 / factor) equal to `gmp` and `dwtref` for 264 small numbers (b in {2, 3, 10, 12, 654, 65537}, k in {1, 3, 7, 29, 101, 251}, c in {+1, -1, +3, -7}, with the default tests, `-fermat`, `-check always`, `-fft+1`), known primes and Fermat-type numbers, mid-size numbers up to `2^86243-1` and `2*65537^8000+1`, forced short lengths (`-fft safety -3`), and checkpoints of `29*654^20003+1` resumed gwnum to cuda, cuda to cuda and cuda to gwnum;
+- shared-GPU speed (not a benchmark): `101*654^330948+1` in PRST (Pocklington with Gerbicz-Li) at L = 373248 about 0.75 ms per op, 1,340 ops/s, with another job using the GPU fully.
 
-Not done yet: device calibration and its cache (design §5), `test_dwt` against the CUDA engine, the engine cross-check against `dwtref` word by word, the round-off soak, and the fused kernels of M3.
+Not done yet: the round-off soak of at least 10^6 squarings per length class, fault injection through a debug switch, a benchmark with the GPU free, a predictor refitted to device measurements, and the fused kernels of M3.
