@@ -102,6 +102,12 @@ namespace arithmetic
         static constexpr double MAX_ROUNDOFF = 0.35;
         // Ratio of the full-run maximum to the predicted (or calibrated) round-off.
         static constexpr double TAIL_FACTOR = 1.4;
+        // Error checks shared by every DWT engine (dwtref, cuda): round-off of a normal op above which
+        // it is suspect, round-off that throws at the next sync point, and the suspect ops a Reliable
+        // commit window tolerates (the device record keeps the first MAX_BAD_OPS of them).
+        static constexpr double SUSPECT_ROUNDOFF = 0.35;
+        static constexpr double HARD_ROUNDOFF = 0.42;
+        static constexpr int MAX_BAD_OPS = 8;
 
         DwtLayout();
         ~DwtLayout();

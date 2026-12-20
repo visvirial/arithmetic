@@ -72,16 +72,19 @@ namespace arithmetic
 
     public:
         // Round-off of a normal op above which it is suspect.
-        static constexpr double SUSPECT_ROUNDOFF = 0.35;
+        static constexpr double SUSPECT_ROUNDOFF = DwtLayout::SUSPECT_ROUNDOFF;
         // Round-off that throws ArithmeticException at the next sync point.
-        static constexpr double HARD_ROUNDOFF = 0.42;
+        static constexpr double HARD_ROUNDOFF = DwtLayout::HARD_ROUNDOFF;
         // Calibration: random squarings per length, log2(N)/16 of them within these bounds, so that a
         // test of a small number spends at most a few percent in it, and adversarial squarings.
         static constexpr int CALIBRATION_SQUARINGS = 4096;
         static constexpr int CALIBRATION_MIN_SQUARINGS = 256;
         static constexpr int CALIBRATION_ADVERSARIAL = 64;
-        // Changes when the device code changes the round-off, invalidates cached calibrations.
+        // Changes when the device code, DwtLayout or the predictor change the round-off of a length;
+        // invalidates calibrations in the ARITH_CUDA_CALIBRATION file.
         static constexpr int ENGINE_VERSION = 1;
+        // Test hook: called on every calibration setup() uses, cached or new; may change it.
+        static void (*calibration_hook)(const DwtLayout& layout, CudaCalibration& res);
 
         virtual ~CudaState();
 
@@ -99,6 +102,8 @@ namespace arithmetic
         virtual void set_next_ops_carefully(int count) override { _careful_count = count; }
 
         DwtLayout& layout() { return _layout; }
+        // S of the careful digit split, for the final length.
+        int64_t careful_split() const { return _careful_split; }
         // The device engine, loaded on first use if setup() did not load it (information only).
         DwtEngine* engine();
         // Calibration of the current length; not valid if setup() ran with information_only.

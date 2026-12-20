@@ -88,7 +88,7 @@ namespace arithmetic
     // MAX_BAD_OPS of them, and their count) and the careful failure flag.
     struct DwtErrorRecord
     {
-        static constexpr int MAX_BAD_OPS = 8;
+        static constexpr int MAX_BAD_OPS = DwtLayout::MAX_BAD_OPS;
 
         double max_err = 0;
         double careful_max_err = 0;
@@ -111,9 +111,9 @@ namespace arithmetic
 
     public:
         // Round-off of a normal op above which it is suspect.
-        static constexpr double SUSPECT_ROUNDOFF = 0.35;
+        static constexpr double SUSPECT_ROUNDOFF = DwtLayout::SUSPECT_ROUNDOFF;
         // Round-off that throws ArithmeticException at the next sync point.
-        static constexpr double HARD_ROUNDOFF = 0.42;
+        static constexpr double HARD_ROUNDOFF = DwtLayout::HARD_ROUNDOFF;
 
         virtual ~DwtRefState();
 

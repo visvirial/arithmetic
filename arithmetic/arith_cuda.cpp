@@ -10,6 +10,8 @@
 namespace arithmetic
 {
 #ifdef ARITH_CUDA
+    static_assert(DWT_ENGINE_MAX_BAD_OPS == DwtLayout::MAX_BAD_OPS, "the device record and DwtLayout disagree on MAX_BAD_OPS");
+
     bool cudaArithmeticInit()
     {
         Arithmetic::arithmetics().emplace_back(new ArithmeticCUDA());
@@ -64,9 +66,10 @@ namespace arithmetic
         _engine_loaded = false;
         _calibration = CudaCalibration();
 
-        int skip = arithmetic()->next_transform;
+        int next_transform = arithmetic()->next_transform;
         double safety_margin = arithmetic()->safety_margin;
-        int L = DwtLayout::select_length(k, b, n, c, skip, safety_margin);
+        bool calibrate_lengths = !arithmetic()->information_only;
+        int L = DwtLayout::select_length(k, b, n, c, calibrate_lengths ? 0 : next_transform, safety_margin);
         _layout.init(k, b, n, c, L);
 
         Giant g = _layout.N0();
@@ -80,27 +83,26 @@ namespace arithmetic
             g /= _factor;
         }
 
-        // The careful split uses S = 2^ceil(bits/2) for digits up to the largest word base.
-        int bits = 0;
-        while (bits < 62 && (1LL << bits) <= _layout.max_base())
-            bits++;
-        _careful_split = 1LL << ((bits + 1)/2);
-
-        // Design section 5: the predictor proposes the length, a calibration on the device confirms it,
-        // else the next length the predictor accepts is tried. next_transform skips predicted lengths.
-        if (!arithmetic()->information_only)
+        // Design section 5: the predictor proposes the lengths, a calibration on the device confirms
+        // them. next_transform = j skips j accepted lengths (design section 5.5), so a length the
+        // calibration rejects does not count. information_only skips predicted lengths, uncalibrated.
+        if (calibrate_lengths)
         {
             try
             {
-                while (true)
+                int accepted = 0;
+                for (int skip = 0; ; skip++)
                 {
+                    if (skip > 0)
+                    {
+                        L = DwtLayout::select_length(k, b, n, c, skip, safety_margin);
+                        _layout.init(k, b, n, c, L);
+                        _engine_loaded = false;
+                    }
                     load_engine();
                     _calibration = cached_calibration();
-                    if (_calibration.accepted(DwtLayout::MAX_ROUNDOFF - safety_margin))
+                    if (_calibration.accepted(DwtLayout::MAX_ROUNDOFF - safety_margin) && accepted++ == next_transform)
                         break;
-                    L = DwtLayout::select_length(k, b, n, c, ++skip, safety_margin);
-                    _layout.init(k, b, n, c, L);
-                    _engine_loaded = false;
                 }
             }
             catch (const ArithmeticException&)
@@ -110,6 +112,13 @@ namespace arithmetic
             }
         }
 
+        // The careful split uses S = 2^ceil(bits/2) for digits up to the largest word base of the
+        // final length.
+        int bits = 0;
+        while (bits < 62 && (1LL << bits) <= _layout.max_base())
+            bits++;
+        _careful_split = 1LL << ((bits + 1)/2);
+
         _N.reset(new Giant(std::move(g)));
         _fingerprint = N()%3417905339UL;
         _predicted_roundoff = DwtLayout::predict_roundoff(k, b, n, c, L);
@@ -117,7 +126,7 @@ namespace arithmetic
         std::string calibrated = "uncalibrated";
         if (_calibration.valid())
         {
-            snprintf(buf, sizeof(buf), "calibrated %.3g", _calibration.random*DwtLayout::TAIL_FACTOR);
+            snprintf(buf, sizeof(buf), "calibrated %.3g%s", _calibration.random*DwtLayout::TAIL_FACTOR, _calibration.cached ? " (cached)" : "");
             calibrated = buf;
         }
         snprintf(buf, sizeof(buf), "CUDA IBDWT%s%s, %s transform length %d, max roundoff predicted %.3g, %s", _device_info.empty() ? "" : " on ", _device_info.data(),
@@ -272,10 +281,10 @@ namespace arithmetic
 
     namespace
     {
-        // Process-wide calibration cache, backed by a small text file. Each line holds the key fields
-        // and the result, tab-separated: version, device, k, b, c, L, round(1000*n/L), random, extreme, coherent, squarings.
-        // ARITH_CUDA_CALIBRATION names the file (default cuda-calibration.txt in the working directory),
-        // an empty value or "none" keeps the cache in memory only.
+        // Process-wide calibration cache, kept in memory. ARITH_CUDA_CALIBRATION names a text file that
+        // backs it (opt-in, design section 5.4); unset, empty or "none" keeps it in memory only. Each
+        // line holds the key fields and the result, tab-separated: version, device, k, b, c, L,
+        // round(1000*n/L), random, extreme, coherent, squarings. ENGINE_VERSION invalidates old lines.
         class CalibrationCache
         {
         public:
@@ -311,7 +320,7 @@ namespace arithmetic
                     return;
                 _loaded = true;
                 const char* env = getenv("ARITH_CUDA_CALIBRATION");
-                _path = env != nullptr ? env : "cuda-calibration.txt";
+                _path = env != nullptr ? env : "";
                 if (_path == "none")
                     _path.clear();
                 if (_path.empty())
@@ -361,14 +370,18 @@ namespace arithmetic
         std::string key = buf;
         CudaCalibration res;
         if (calibration_cache().find(key, res))
-        {
             res.cached = true;
-            return res;
+        else
+        {
+            res = calibrate();
+            calibration_cache().store(key, res);
         }
-        res = calibrate();
-        calibration_cache().store(key, res);
+        if (calibration_hook != nullptr)
+            calibration_hook(_layout, res);
         return res;
     }
+
+    void (*CudaState::calibration_hook)(const DwtLayout& layout, CudaCalibration& res) = nullptr;
 
     CudaCalibration CudaState::calibrate()
     {
